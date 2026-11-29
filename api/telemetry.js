@@ -164,6 +164,60 @@ async function fetchChartDay(cfg, dateStr) {
   }));
 }
 
+function summarizeDayPoints(dateStr, points, rowCount = 0) {
+  let pvWh = 0, mpptWh = 0, chargeWh = 0, dischargeWh = 0, loadWh = 0;
+  let peakPvW = 0, peakMpptW = 0, maxLux = 0, maxTemp = 0;
+
+  if (Array.isArray(points) && points.length > 0) {
+    const parseMs = (ts) => {
+      const m = Date.parse(String(ts || "").replace(" ", "T"));
+      return Number.isFinite(m) ? m : 0;
+    };
+    const sorted = points.slice().sort((a, b) => parseMs(a.ts) - parseMs(b.ts));
+    for (let i = 0; i < sorted.length; i++) {
+      const cur = sorted[i];
+      if (cur.pv.p > peakPvW) peakPvW = cur.pv.p;
+      if (cur.mppt.p > peakMpptW) peakMpptW = cur.mppt.p;
+      if (cur.lux > maxLux) maxLux = cur.lux;
+      if (cur.temp > maxTemp) maxTemp = cur.temp;
+
+      let dtH = 1 / 60;
+      let pvP = cur.pv.p, mpptP = cur.mppt.p, battP = cur.batt.p, loadP = cur.load.p;
+      if (i > 0) {
+        const prev = sorted[i - 1];
+        const diffH = (parseMs(cur.ts) - parseMs(prev.ts)) / 3600000;
+        if (diffH > 0 && diffH <= 0.1) {
+          dtH = diffH;
+          pvP = (prev.pv.p + cur.pv.p) / 2;
+          mpptP = (prev.mppt.p + cur.mppt.p) / 2;
+          battP = (prev.batt.p + cur.batt.p) / 2;
+          loadP = (prev.load.p + cur.load.p) / 2;
+        }
+      }
+      pvWh += Math.max(0, pvP) * dtH;
+      mpptWh += Math.max(0, mpptP) * dtH;
+      if (battP < -0.15) chargeWh += Math.abs(battP) * dtH;
+      else if (battP > 0.15) dischargeWh += Math.abs(battP) * dtH;
+      loadWh += Math.max(0, loadP) * dtH;
+    }
+  }
+
+  return {
+    date: dateStr,
+    count: rowCount || (Array.isArray(points) ? points.length : 0),
+    pointsCount: Array.isArray(points) ? points.length : 0,
+    pvWh: Number(pvWh.toFixed(3)),
+    mpptWh: Number(mpptWh.toFixed(3)),
+    chargeWh: Number(chargeWh.toFixed(3)),
+    dischargeWh: Number(dischargeWh.toFixed(3)),
+    loadWh: Number(loadWh.toFixed(3)),
+    peakPvW: Number(peakPvW.toFixed(2)),
+    peakMpptW: Number(peakMpptW.toFixed(2)),
+    maxLux: Number(maxLux.toFixed(1)),
+    maxTemp: Number(maxTemp.toFixed(2)),
+  };
+}
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
@@ -230,6 +284,53 @@ module.exports = async function handler(req, res) {
           date: filterDate,
           count: chartPoints.length,
           data: chartPoints,
+        });
+      }
+
+      // 2b. Ringkasan Energi Harian multi-hari (untuk Bar Chart Produksi & Konsumsi Harian)
+      if (mode === "daily") {
+        const maxDays = Math.min(10, Math.max(1, Number(req.query?.days || 7)));
+        const datesRes = await fetch(`${cfg.url}/rest/v1/rpc/get_plts_dates`, {
+          method: "POST",
+          headers: sbHeaders(cfg.key),
+          body: "{}",
+        });
+
+        let targetDates = [];
+        if (datesRes.ok) {
+          const datesRaw = await datesRes.json();
+          if (Array.isArray(datesRaw)) {
+            targetDates = datesRaw
+              .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d.date_key || "")))
+              .sort((a, b) => String(b.date_key).localeCompare(String(a.date_key)))
+              .slice(0, maxDays)
+              .map((d) => ({ date: String(d.date_key), count: Number(d.row_count || 0) }));
+          }
+        } else {
+          // Fallback: cek N hari kalender terakhir (WIB)
+          const nowWib = Date.now() + 7 * 3600000;
+          for (let d = 0; d < maxDays; d++) {
+            const dt = new Date(nowWib - d * 86400000).toISOString().slice(0, 10);
+            targetDates.push({ date: dt, count: 0 });
+          }
+        }
+
+        const summaries = await Promise.all(
+          targetDates.map(async (item) => {
+            const pts = await fetchChartDay(cfg, item.date);
+            const cnt = item.count || (pts.length > 0 ? await fetchExactCount(cfg, item.date) : 0);
+            return summarizeDayPoints(item.date, pts, cnt);
+          })
+        );
+
+        const days = summaries
+          .filter((d) => d.count > 0 || d.pointsCount > 0)
+          .sort((a, b) => a.date.localeCompare(b.date));
+
+        return res.status(200).json({
+          ok: true,
+          cloud: true,
+          days,
         });
       }
 
