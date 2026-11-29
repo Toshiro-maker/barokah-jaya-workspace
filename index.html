@@ -472,8 +472,31 @@
       if (needle) needle.style.transform = `rotate(${(-90 + ratio * 180).toFixed(1)}deg)`;
     }
 
-    function applyPreviewTelemetry(d, isCloud = false) {
-      if (!d || !d.pv || !d.mppt || !d.batt || !d.load) return;
+    function parseWibEpochMs(tsStr) {
+      if (typeof tsStr !== "string") return NaN;
+      const t = tsStr.trim();
+      if (!/^\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2}$/.test(t)) return NaN;
+      return Date.parse(`${t.replace(" ", "T")}+07:00`);
+    }
+
+    function applyPreviewTelemetry(d, isCloud = false, isOffline = false) {
+      if (isOffline || !d || !d.pv || !d.mppt || !d.batt || !d.load) {
+        document.getElementById("miniPvW").textContent   = "0.00 W";
+        document.getElementById("miniMpptW").textContent = "0.00 W";
+        document.getElementById("miniBattW").textContent = "0.00 W";
+        document.getElementById("miniLoadW").textContent = "0.00 W";
+        document.getElementById("idxGaugePvVal").textContent = "0.00 W";
+        document.getElementById("idxGaugeBattVal").textContent = "0.00 V";
+        setMiniGauge("idxGaugePvArc", "idxGaugePvNeedle", 0, 0, 50);
+        setMiniGauge("idxGaugeBattArc", "idxGaugeBattNeedle", 0, 10, 14.8);
+        document.getElementById("miniWeatherPill").textContent = "🔌 Offline";
+        const lastT = d?.ts ? (d.ts.split(" ")[1] || d.ts) : "--:--:--";
+        document.getElementById("miniTelemStamp").textContent = `Terakhir: ${lastT} WIB`;
+        document.getElementById("previewCloudDot").className = "w-2 h-2 rounded-full bg-rose-500";
+        document.getElementById("previewSourceLabel").textContent = "ALAT OFFLINE / TIDAK AKTIF";
+        return;
+      }
+
       const pvP = Number(d.pv.p || 0);
       const mpptP = Number(d.mppt.p || 0);
       const battP = Math.abs(Number(d.batt.p || 0));
@@ -497,29 +520,35 @@
 
       if (isCloud) {
         document.getElementById("previewCloudDot").className = "live-dot w-2 h-2 rounded-full bg-emerald-400";
-        document.getElementById("previewSourceLabel").textContent = "SUPABASE CLOUD TERHUBUNG";
+        document.getElementById("previewSourceLabel").textContent = "ALAT AKTIF • SUPABASE";
       }
     }
 
-    try {
-      const cached = JSON.parse(localStorage.getItem("barokah_jaya_last_telem_v1") || "null");
-      if (cached) applyPreviewTelemetry(cached, false);
-    } catch {}
-
-    // Live Cloud Hydration on Landing Page (non-blocking)
+    // Live Cloud Hydration on Landing Page (non-blocking, tidak pakai cache lokal yang bisa basi saat alat mati)
     fetch("/api/telemetry?mode=summary", { cache: "no-store" })
       .then((r) => r.ok ? r.json() : null)
       .then((json) => {
-        if (!json || !json.ok) return;
+        if (!json || !json.ok) {
+          applyPreviewTelemetry(null, false, true);
+          return;
+        }
         const cntEl = document.getElementById("statCloudRows");
         if (cntEl && typeof json.totalCount === "number") {
           cntEl.textContent = json.totalCount.toLocaleString("id-ID");
         }
         if (Array.isArray(json.latest) && json.latest.length > 0) {
-          applyPreviewTelemetry(json.latest[json.latest.length - 1], true);
+          const newest = json.latest[json.latest.length - 1];
+          const wibMs = parseWibEpochMs(newest.ts);
+          const ageMs = Number.isFinite(wibMs) ? (Date.now() - wibMs) : Infinity;
+          const isFresh = ageMs >= -120000 && ageMs <= 65000;
+          applyPreviewTelemetry(newest, isFresh, !isFresh);
+        } else {
+          applyPreviewTelemetry(null, false, true);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        applyPreviewTelemetry(null, false, true);
+      });
 
     document.getElementById("footerYear").textContent = new Date().getFullYear();
 
