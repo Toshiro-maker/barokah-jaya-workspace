@@ -287,9 +287,9 @@ module.exports = async function handler(req, res) {
         });
       }
 
-      // 2b. Ringkasan Energi Harian multi-hari (untuk Bar Chart Produksi & Konsumsi Harian)
+      // 2b. Ringkasan Energi Harian multi-hari (untuk Bar Chart & Tabel Histori Produksi/Konsumsi Harian)
       if (mode === "daily") {
-        const maxDays = Math.min(10, Math.max(1, Number(req.query?.days || 7)));
+        const reqDays = Math.min(30, Math.max(1, Number(req.query?.days || 7)));
         const datesRes = await fetch(`${cfg.url}/rest/v1/rpc/get_plts_dates`, {
           method: "POST",
           headers: sbHeaders(cfg.key),
@@ -303,13 +303,14 @@ module.exports = async function handler(req, res) {
             targetDates = datesRaw
               .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d.date_key || "")))
               .sort((a, b) => String(b.date_key).localeCompare(String(a.date_key)))
-              .slice(0, maxDays)
+              .slice(0, reqDays)
               .map((d) => ({ date: String(d.date_key), count: Number(d.row_count || 0) }));
           }
         } else {
-          // Fallback: cek N hari kalender terakhir (WIB)
+          // Fallback tanpa RPC dibatasi maks 7 hari agar tetap cepat di Serverless
+          const fallbackDays = Math.min(7, reqDays);
           const nowWib = Date.now() + 7 * 3600000;
-          for (let d = 0; d < maxDays; d++) {
+          for (let d = 0; d < fallbackDays; d++) {
             const dt = new Date(nowWib - d * 86400000).toISOString().slice(0, 10);
             targetDates.push({ date: dt, count: 0 });
           }
