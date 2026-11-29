@@ -223,6 +223,13 @@
 
         <div class="grid grid-cols-1 gap-2">
           <div class="cockpit-subcard rounded-xl p-2.5">
+            <div class="text-[9px] txt-muted font-mono uppercase tracking-wider mb-1">Perangkat ESP32-S3</div>
+            <div class="flex items-center gap-2 text-xs">
+              <span id="sideDeviceDot" class="w-2 h-2 rounded-full bg-slate-500 shrink-0"></span>
+              <span id="sideDeviceText" class="txt-sub font-mono text-[11px] truncate">Menunggu data...</span>
+            </div>
+          </div>
+          <div class="cockpit-subcard rounded-xl p-2.5">
             <div class="text-[9px] txt-muted font-mono uppercase tracking-wider mb-1">Database 24/7</div>
             <div class="flex items-center gap-2 text-xs">
               <span id="cloudDot" class="w-2 h-2 rounded-full bg-slate-500 shrink-0"></span>
@@ -260,6 +267,11 @@
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
+          <span id="deviceBadge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800/70 border border-slate-700 text-xs font-mono text-slate-300 transition-all">
+            <span id="deviceDot" class="w-2 h-2 rounded-full bg-slate-400"></span>
+            <span id="deviceText">ALAT: CEK...</span>
+          </span>
+
           <span id="weatherTopPill" class="cockpit-pill hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono">
             <span id="weatherEmoji">🌙</span>
             <span id="weatherText">GELAP</span>
@@ -547,9 +559,9 @@
 
                   <!-- CENTRAL HUB: DC BUS -->
                   <g id="node-bus" class="flow-node" onclick="selectHmiNode('bus')">
-                    <circle id="busCardBorder" cx="420" cy="170" r="22" fill="#0d1524" stroke="#14b8a6" stroke-width="2" />
-                    <text x="420" y="167" text-anchor="middle" fill="#2dd4bf" font-size="9" font-weight="700" font-family="JetBrains Mono, monospace">BUS</text>
-                    <text id="svgBusV" x="420" y="179" text-anchor="middle" fill="#f1f5f9" font-size="9.5" font-weight="700" font-family="JetBrains Mono, monospace">0.0V</text>
+                    <circle id="busCardBorder" cx="420" cy="170" r="24" fill="#0d1524" stroke="#14b8a6" stroke-width="2" />
+                    <text x="420" y="166" text-anchor="middle" fill="#2dd4bf" font-size="8.5" font-weight="700" font-family="JetBrains Mono, monospace">BUS</text>
+                    <text id="svgBusV" x="420" y="179" text-anchor="middle" fill="#f1f5f9" font-size="8.5" font-weight="700" font-family="JetBrains Mono, monospace">0.00V</text>
                   </g>
 
                   <!-- NODE 1: PANEL SURYA -->
@@ -1226,6 +1238,15 @@
               <div class="cockpit-subcard rounded-xl p-3.5"><span class="txt-muted block font-sans text-[11px] mb-1">Password</span><span class="txt-main">barokah123</span></div>
               <div class="cockpit-subcard rounded-xl p-3.5 border-teal-500/30"><span class="txt-muted block font-sans text-[11px] mb-1">Alamat Portal</span><span class="text-teal-400">http://192.168.4.1</span></div>
             </div>
+            <div class="cockpit-subcard rounded-xl p-3.5 text-[11px] txt-sub space-y-1.5">
+              <div class="font-bold text-amber-400 flex items-center gap-1.5">
+                <i data-lucide="wrench" class="w-3.5 h-3.5"></i>
+                Tips Kalibrasi Jika Tegangan INA219 MPPT / Baterai / Beban Berbeda
+              </div>
+              <p class="leading-relaxed txt-muted">
+                Pastikan pin <code class="text-teal-400">GND</code> keempat modul INA219 terhubung langsung ke common ground ESP32 (star-ground, tidak menumpang kabel arus beban), lalu samakan offset tegangan (<code class="text-teal-400">v1, v2, v3</code>) via Portal AP atau perintah Serial <code class="text-teal-400">syncbus &lt;volt_multimeter&gt;</code> agar pembacaan MPPT, Baterai, Beban, dan SoC identik dengan multimeter.
+              </p>
+            </div>
           </div>
         </section>
 
@@ -1263,6 +1284,8 @@
 
     const PLN_RP_PER_KWH = 1444.70;
     const CO2_KG_PER_KWH = 0.85;
+    const DEVICE_MQTT_TIMEOUT_MS = 18000;
+    const DEVICE_CLOUD_FRESH_MS  = 65000;
 
     const IDB_NAME  = "BarokahJayaPLTS_DB";
     const IDB_VER   = 1;
@@ -1276,6 +1299,13 @@
     let cloudAvailable = false;
     let hasLiveMqttPacket = false;
     let lastCloudErrorAlerted = "";
+
+    let lastMqttPacketAtMs = 0;
+    let mqttLwtStatus = null; // "online" | "offline" | null
+    let lastCloudLatestRow = null;
+    let lastDeviceSeenTs = "";
+    let isDeviceCurrentlyOnline = false;
+    let hasShownInitialOfflineLog = false;
 
     let recordedDataset = [];
     let seenTimestamps = new Set();
@@ -1414,6 +1444,94 @@
           container.firstElementChild.classList.remove("toast-visible","toast-hiding");
         }, 300);
       }, 3200);
+    }
+
+    function parseWibEpochMs(tsStr) {
+      if (typeof tsStr !== "string") return NaN;
+      const t = tsStr.trim();
+      if (!/^\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2}$/.test(t)) return NaN;
+      return Date.parse(`${t.replace(" ", "T")}+07:00`);
+    }
+
+    function createOfflineTelemetry(lastSeenTs = "--") {
+      return {
+        ts: lastSeenTs || "--",
+        sd: false,
+        lux: 0,
+        temp: 0,
+        pv:   { v: 0, i: 0, p: 0 },
+        mppt: { v: 0, i: 0, p: 0 },
+        batt: { v: 0, i: 0, p: 0 },
+        load: { v: 0, i: 0, p: 0 },
+      };
+    }
+
+    function evaluateDeviceState() {
+      const now = Date.now();
+      const mqttFresh = lastMqttPacketAtMs > 0 && (now - lastMqttPacketAtMs) <= DEVICE_MQTT_TIMEOUT_MS;
+      if (mqttLwtStatus === "offline" && !mqttFresh) {
+        return { online: false, via: "LWT", ageSec: null };
+      }
+      if (mqttFresh) {
+        return { online: true, via: "MQTT", ageSec: Math.round((now - lastMqttPacketAtMs) / 1000) };
+      }
+      if (lastCloudLatestRow && lastCloudLatestRow.ts) {
+        const wibMs = parseWibEpochMs(lastCloudLatestRow.ts);
+        if (Number.isFinite(wibMs)) {
+          const ageMs = now - wibMs;
+          if (ageMs >= -120000 && ageMs <= DEVICE_CLOUD_FRESH_MS) {
+            return { online: true, via: "Cloud", ageSec: Math.max(0, Math.round(ageMs / 1000)) };
+          }
+          return { online: false, via: "TIMEOUT", ageSec: Math.max(0, Math.round(ageMs / 1000)) };
+        }
+      }
+      return { online: false, via: "INIT", ageSec: null };
+    }
+
+    function syncDeviceLiveDisplay() {
+      const state = evaluateDeviceState();
+      const badge  = document.getElementById("deviceBadge");
+      const dot    = document.getElementById("deviceDot");
+      const txt    = document.getElementById("deviceText");
+      const sDot   = document.getElementById("sideDeviceDot");
+      const sTxt   = document.getElementById("sideDeviceText");
+
+      if (state.online) {
+        if (badge) badge.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-xs font-mono text-emerald-400 transition-all";
+        if (dot) dot.className = "scan-led w-2 h-2 rounded-full bg-emerald-400";
+        if (txt) txt.textContent = `ALAT: AKTIF (${state.via})`;
+        if (sDot) sDot.className = "scan-led w-2 h-2 rounded-full bg-emerald-400 shrink-0";
+        if (sTxt) sTxt.textContent = `ESP32-S3 Aktif (${state.via})`;
+
+        if (!isDeviceCurrentlyOnline && lastLiveTelemetry) {
+          alarmHistory.unshift({ time: (lastLiveTelemetry.ts || "").split(" ")[1] || "--:--:--", code: "SYS-ON", msg: `Perangkat ESP32-S3 aktif mengirim data (${state.via})` });
+          if (alarmHistory.length > 50) alarmHistory.pop();
+          renderAlarmHistoryTable();
+        }
+        isDeviceCurrentlyOnline = true;
+        hasLiveMqttPacket = state.via === "MQTT";
+
+        const activeData = (state.via === "MQTT" && lastLiveTelemetry) ? lastLiveTelemetry : (lastCloudLatestRow || lastLiveTelemetry);
+        if (activeData) renderPowerFlowUI(activeData, { offline: false, via: state.via });
+      } else {
+        hasLiveMqttPacket = false;
+        if (badge) badge.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs font-mono text-rose-400 transition-all";
+        if (dot) dot.className = "w-2 h-2 rounded-full bg-rose-500";
+        if (txt) txt.textContent = state.via === "INIT" ? "ALAT: MENUNGGU" : "ALAT: MATI / OFFLINE";
+        if (sDot) sDot.className = "w-2 h-2 rounded-full bg-rose-500 shrink-0";
+        if (sTxt) sTxt.textContent = state.via === "INIT" ? "Menunggu data alat..." : "ESP32-S3 Mati / Offline";
+
+        const nowTime = new Date().toTimeString().slice(0, 8);
+        if (isDeviceCurrentlyOnline || (!hasShownInitialOfflineLog && state.via !== "INIT")) {
+          hasShownInitialOfflineLog = true;
+          const seenInfo = lastDeviceSeenTs ? ` • Terakhir: ${lastDeviceSeenTs} WIB` : "";
+          alarmHistory.unshift({ time: nowTime, code: "SYS-OFF", msg: `Perangkat ESP32-S3 tidak mengirim data / Offline${seenInfo}` });
+          if (alarmHistory.length > 50) alarmHistory.pop();
+          renderAlarmHistoryTable();
+        }
+        isDeviceCurrentlyOnline = false;
+        renderPowerFlowUI(createOfflineTelemetry(lastDeviceSeenTs || "--"), { offline: true, via: state.via });
+      }
     }
 
     function normalizeTelemetry(d) {
@@ -1605,12 +1723,15 @@
             await mergeIncomingBatch(cloudLatestRows, false);
             const newest = cloudLatestRows[cloudLatestRows.length - 1];
             if (newest) {
-              lastLiveTelemetry = newest;
-              if (!hasLiveMqttPacket) renderPowerFlowUI(newest);
+              lastCloudLatestRow = newest;
+              lastDeviceSeenTs = newest.ts;
               updateCockpitMiniCharts();
             }
+          } else {
+            lastCloudLatestRow = null;
           }
         }
+        syncDeviceLiveDisplay();
 
         recomputeTodayExtremes();
         syncAccDateDropdown();
@@ -2455,9 +2576,39 @@
       if (lastRenderedTelemetry) renderInspectorBar(lastRenderedTelemetry);
     }
 
-    function renderInspectorBar(d) {
+    /** Menghitung tegangan DC Bus referensi (memprioritaskan MPPT/tegangan bus tertinggi saat paralel agar tidak terseret drop ground node lain) dan selisih antar node. */
+    function computeBusVoltageInfo(d) {
+      const mpptV = d.mppt.v > 1 ? d.mppt.v : 0;
+      const battV = d.batt.v > 1 ? d.batt.v : 0;
+      const loadV = d.load.v > 1 ? d.load.v : 0;
+      const vals = [mpptV, battV, loadV].filter((v) => v > 0);
+      if (vals.length === 0) return { busV: 0, spreadV: 0, refLabel: "-" };
+
+      const maxV = Math.max(...vals);
+      const minV = Math.min(...vals);
+      const spreadV = maxV - minV;
+
+      // Saat node bus berada dalam deviasi <= 0.3V dari puncak, prioritaskan INA2 MPPT sebagai referensi terdekat pengukuran real
+      let busV = maxV;
+      let refLabel = "Max Bus";
+      if (mpptV > 0 && (maxV - mpptV) <= 0.3) {
+        busV = mpptV;
+        refLabel = "INA2 MPPT";
+      } else if (battV > 0 && (maxV - battV) <= 0.15) {
+        busV = battV;
+        refLabel = "INA3 BATT";
+      }
+      return { busV, spreadV, refLabel };
+    }
+
+    function renderInspectorBar(d, isOffline = false) {
       const box = document.getElementById("hmiInspectorDetail");
       if (!box || !d) return;
+      if (isOffline) {
+        const lastLbl = lastDeviceSeenTs && lastDeviceSeenTs !== "--" ? ` • Terakhir aktif: ${lastDeviceSeenTs} WIB` : "";
+        box.innerHTML = `<span class="text-rose-400 font-bold">ALAT OFFLINE</span><span>ESP32-S3 tidak mengirim data (baterai habis / mati / terputus)${lastLbl}</span>`;
+        return;
+      }
       const pvP = d.pv.p, mpptP = d.mppt.p, battP = Math.abs(d.batt.p), loadP = d.load.p;
       const isCharging = d.batt.i < -0.015, isDischarging = d.batt.i > 0.015;
       const pIn = (mpptP > 0.15 ? mpptP : 0) + (isDischarging ? battP : 0);
@@ -2466,6 +2617,7 @@
       const iIn = (d.mppt.i > 0 ? d.mppt.i : 0) + (isDischarging ? d.batt.i : 0);
       const iOut = (d.load.i > 0 ? d.load.i : 0) + (isCharging ? Math.abs(d.batt.i) : 0);
       const iDiff = iIn - iOut;
+      const busInfo = computeBusVoltageInfo(d);
 
       if (selectedHmiNode === "pv") {
         box.innerHTML = `<span class="text-amber-400 font-bold">PV-01</span><span>${d.pv.v.toFixed(2)}V • ${d.pv.i.toFixed(3)}A</span><span>Lux: <b class="text-amber-300">${d.lux.toFixed(1)} lx</b></span><span>Suhu: <b class="text-rose-300">${d.temp.toFixed(2)}°C</b></span>`;
@@ -2474,7 +2626,10 @@
         const effStr = faultNoPv ? "INPUT AUX/NO PV" : pvP > 0.3 ? `${Math.min(100, (mpptP / pvP) * 100).toFixed(1)}%` : "STANDBY";
         box.innerHTML = `<span class="text-teal-400 font-bold">MPPT</span><span>${d.mppt.v.toFixed(2)}V • ${d.mppt.i.toFixed(3)}A</span><span>Eff: <b class="text-teal-300">${effStr}</b></span>`;
       } else if (selectedHmiNode === "bus") {
-        box.innerHTML = `<span class="text-teal-300 font-bold">BUS-DC</span><span>Pin: <b class="text-teal-300">${pIn.toFixed(2)}W</b></span><span>Pout: <b class="text-purple-300">${pOut.toFixed(2)}W</b></span><span>ΔP: <b class="text-white">${pDelta >= 0 ? "+" : ""}${pDelta.toFixed(2)}W</b></span><span>KCL: <b class="${Math.abs(iDiff) <= 0.15 ? "text-emerald-400" : "text-amber-400"}">${iDiff >= 0 ? "+" : ""}${iDiff.toFixed(3)}A</b></span>`;
+        const dvHtml = busInfo.spreadV > 0.15
+          ? `<span>ΔVbus: <b class="text-amber-400" title="Selisih MPPT/Batt/Load — cek GND/kalibrasi cV">${busInfo.spreadV.toFixed(2)}V</b></span>`
+          : "";
+        box.innerHTML = `<span class="text-teal-300 font-bold">BUS-DC</span><span>Vbus (${busInfo.refLabel}): <b class="text-white">${busInfo.busV.toFixed(2)}V</b></span><span>Pin: <b class="text-teal-300">${pIn.toFixed(2)}W</b></span><span>Pout: <b class="text-purple-300">${pOut.toFixed(2)}W</b></span><span>ΔP: <b class="text-white">${pDelta >= 0 ? "+" : ""}${pDelta.toFixed(2)}W</b></span><span>KCL: <b class="${Math.abs(iDiff) <= 0.15 ? "text-emerald-400" : "text-amber-400"}">${iDiff >= 0 ? "+" : ""}${iDiff.toFixed(3)}A</b></span>${dvHtml}`;
       } else if (selectedHmiNode === "batt") {
         const soc = estimateLiFePO4SoC(d.batt.v);
         const dirText = isCharging ? "Mengisi (Charge)" : isDischarging ? "Terpakai (Discharge)" : "Standby";
@@ -2496,13 +2651,20 @@
       updateOne("pv", d.pv); updateOne("mppt", d.mppt); updateOne("batt", d.batt); updateOne("load", d.load);
     }
 
-    function renderChannelStackAndTable(d, faultMpptNoPv) {
+    function renderChannelStackAndTable(d, faultMpptNoPv, isOffline = false) {
       const stackEl = document.getElementById("channelBarsContainer");
       const tbody   = document.getElementById("channelStatusBody");
-      const isCharging = d.batt.i < -0.015, isDischarging = d.batt.i > 0.015;
-      const soc = estimateLiFePO4SoC(d.batt.v);
+      const isCharging = !isOffline && d.batt.i < -0.015, isDischarging = !isOffline && d.batt.i > 0.015;
+      const soc = isOffline ? 0 : estimateLiFePO4SoC(d.batt.v);
 
-      const items = [
+      const items = isOffline ? [
+        { name: "INA1 PV (0x40)",     pct: 0, val: "0.00 W", sub: "0.00V • 0.000A", col: "#64748b", status: "OFFLINE", ok: false },
+        { name: "INA2 MPPT (0x41)",   pct: 0, val: "0.00 W", sub: "0.00V • 0.000A", col: "#64748b", status: "OFFLINE", ok: false },
+        { name: "INA3 BATT (0x44)",   pct: 0, val: "--%",    sub: "0.00V • +0.000A", col: "#64748b", status: "OFFLINE", ok: false },
+        { name: "INA4 LOAD (0x45)",   pct: 0, val: "0.00 W", sub: "0.00V • 0.000A", col: "#64748b", status: "OFFLINE", ok: false },
+        { name: "SEN0390 LUX (0x4A)", pct: 0, val: "0 lx",   sub: "Alat Mati",      col: "#64748b", status: "OFFLINE", ok: false },
+        { name: "DS18B20 (Pin 5)",    pct: 0, val: "0.0°C",  sub: "Alat Mati",      col: "#64748b", status: "OFFLINE", ok: false },
+      ] : [
         { name: "INA1 PV (0x40)",     pct: Math.min(100, (d.pv.p / 50) * 100),   val: `${d.pv.p.toFixed(2)} W`,   sub: `${d.pv.v.toFixed(2)}V • ${d.pv.i.toFixed(3)}A`,   col: "#f59e0b", status: d.pv.p > 0.15 ? "GEN" : "IDLE", ok: d.pv.v > 0.05 || d.lux < 10 },
         { name: "INA2 MPPT (0x41)",   pct: Math.min(100, (d.mppt.p / 50) * 100), val: `${d.mppt.p.toFixed(2)} W`, sub: `${d.mppt.v.toFixed(2)}V • ${d.mppt.i.toFixed(3)}A`, col: "#14b8a6", status: faultMpptNoPv ? "BUS ON" : d.mppt.p > 0.15 ? "TRACK" : "IDLE", ok: true },
         { name: "INA3 BATT (0x44)",   pct: d.batt.v > 1 ? soc : 0,               val: `~${d.batt.v > 1 ? soc : 0}%`, sub: `${d.batt.v.toFixed(2)}V • ${d.batt.i >= 0 ? "+" : ""}${d.batt.i.toFixed(3)}A`, col: isDischarging ? "#fb923c" : "#10b981", status: isCharging ? "CHG" : isDischarging ? "DIS" : "STBY", ok: d.batt.v >= 11.4 || d.batt.v <= 1 },
@@ -2538,8 +2700,8 @@
           { node: "CONV-01 (0x41)", st: items[1].status, stCol: items[1].col, v: `${d.mppt.v.toFixed(2)} V`, i: `${d.mppt.i.toFixed(3)} A`, p: `${d.mppt.p.toFixed(2)} W`,          ok: items[1].ok },
           { node: "BATT-01 (0x44)", st: items[2].status, stCol: items[2].col, v: `${d.batt.v.toFixed(2)} V`, i: `${d.batt.i >= 0 ? "+" : ""}${d.batt.i.toFixed(3)} A`, p: `${Math.abs(d.batt.p).toFixed(2)} W`, ok: items[2].ok },
           { node: "LOAD-01 (0x45)", st: items[3].status, stCol: items[3].col, v: `${d.load.v.toFixed(2)} V`, i: `${d.load.i.toFixed(3)} A`, p: `${d.load.p.toFixed(2)} W`,          ok: items[3].ok },
-          { node: "SEN0390 (0x4A)", st: "ACTIVE",        stCol: "#fbbf24",    v: `${d.lux.toFixed(1)} lx`,   i: "I2C 50kHz",                p: items[4].sub,                         ok: true },
-          { node: "DS18B20 (IO5)",  st: d.temp > 0 ? "OK" : "ERR", stCol: d.temp > 0 ? "#38bdf8" : "#f43f5e", v: `${d.temp.toFixed(2)} °C`, i: "1-Wire", p: items[5].sub, ok: d.temp > 0 },
+          { node: "SEN0390 (0x4A)", st: isOffline ? "OFFLINE" : "ACTIVE", stCol: isOffline ? "#64748b" : "#fbbf24", v: `${d.lux.toFixed(1)} lx`, i: isOffline ? "-" : "I2C 50kHz", p: items[4].sub, ok: !isOffline },
+          { node: "DS18B20 (IO5)",  st: isOffline ? "OFFLINE" : (d.temp > 0 ? "OK" : "ERR"), stCol: isOffline ? "#64748b" : (d.temp > 0 ? "#38bdf8" : "#f43f5e"), v: `${d.temp.toFixed(2)} °C`, i: isOffline ? "-" : "1-Wire", p: items[5].sub, ok: !isOffline && d.temp > 0 },
         ];
         tbody.innerHTML = rows.map((r) => `
           <tr class="table-row-hover">
@@ -2548,7 +2710,7 @@
             <td class="py-2 px-2 txt-sub">${r.v}</td>
             <td class="py-2 px-2 txt-sub">${r.i}</td>
             <td class="py-2 px-2 txt-main font-semibold">${r.p}</td>
-            <td class="py-2 px-2 text-center"><span class="inline-block w-2.5 h-2.5 rounded-full ${r.ok ? "bg-emerald-400" : "bg-amber-400"}"></span></td>
+            <td class="py-2 px-2 text-center"><span class="inline-block w-2.5 h-2.5 rounded-full ${isOffline ? "bg-rose-500" : (r.ok ? "bg-emerald-400" : "bg-amber-400")}"></span></td>
           </tr>
         `).join("");
       }
@@ -2557,15 +2719,27 @@
     // ════════════════════════════════════════
     // MAIN RENDER TELEMETRY UI (LIVE ONLY)
     // ════════════════════════════════════════
-    function renderPowerFlowUI(d) {
+    function renderPowerFlowUI(d, opts = {}) {
+      const isOffline = Boolean(opts.offline);
       lastRenderedTelemetry = d;
-      const timeOnly = (d.ts || "--:--:--").split(" ")[1] || d.ts;
+      const timeOnly = isOffline ? "OFFLINE" : ((d.ts || "--:--:--").split(" ")[1] || d.ts);
       document.getElementById("rtcText").textContent = timeOnly;
       const topSub = document.getElementById("topDateSub");
-      if (topSub) topSub.textContent = `${d.ts || "--"} WIB • Siklus Telemetri 1s`;
+      if (topSub) {
+        if (isOffline) {
+          topSub.textContent = (lastDeviceSeenTs && lastDeviceSeenTs !== "--")
+            ? `ALAT OFFLINE (Tidak ada data) • Terakhir aktif: ${lastDeviceSeenTs} WIB`
+            : "ALAT OFFLINE / MENUNGGU • ESP32-S3 belum mengirim data";
+        } else {
+          topSub.textContent = `${d.ts || "--"} WIB • Siklus Telemetri 1s (${opts.via || "Live"})`;
+        }
+      }
 
       const sdBadge = document.getElementById("sdBadge"), sdText = document.getElementById("sdText");
-      if (typeof d.sd === "boolean") {
+      if (isOffline) {
+        sdBadge.className = "hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg cockpit-pill text-xs font-mono transition-all";
+        sdText.textContent = "SD: OFFLINE";
+      } else if (typeof d.sd === "boolean") {
         sdBadge.className = d.sd
           ? "hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-xs font-mono text-emerald-400 transition-all"
           : "hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs font-mono text-rose-400 transition-all";
@@ -2574,54 +2748,60 @@
 
       // Weather condition
       let skyEmoji = "🌙", skyLabel = "Malam / Gelap", skyShort = "GELAP", skyBadgeCls = "bg-slate-800 text-slate-300";
-      if (d.lux >= 45000)      { skyEmoji = "🔆"; skyLabel = "Terik Maksimal"; skyShort = "TERIK";   skyBadgeCls = "bg-amber-500/20 text-amber-400 border border-amber-500/35"; }
-      else if (d.lux >= 15000) { skyEmoji = "☀️"; skyLabel = "Cerah Terang";   skyShort = "CERAH";   skyBadgeCls = "bg-amber-500/15 text-amber-300 border border-amber-500/30"; }
-      else if (d.lux >= 2500)  { skyEmoji = "🌤️"; skyLabel = "Cerah Berawan";  skyShort = "BERAWAN"; skyBadgeCls = "bg-sky-500/15 text-sky-400 border border-sky-500/30"; }
-      else if (d.lux >= 150)   { skyEmoji = "☁️"; skyLabel = "Mendung";        skyShort = "MENDUNG"; skyBadgeCls = "bg-slate-700 text-slate-200"; }
+      if (isOffline) {
+        skyEmoji = "🔌"; skyLabel = "Alat Mati / Tidak Aktif"; skyShort = "OFFLINE";
+        skyBadgeCls = "bg-rose-500/15 text-rose-400 border border-rose-500/35";
+      } else if (d.lux >= 45000) { skyEmoji = "🔆"; skyLabel = "Terik Maksimal"; skyShort = "TERIK";   skyBadgeCls = "bg-amber-500/20 text-amber-400 border border-amber-500/35"; }
+      else if (d.lux >= 15000)   { skyEmoji = "☀️"; skyLabel = "Cerah Terang";   skyShort = "CERAH";   skyBadgeCls = "bg-amber-500/15 text-amber-300 border border-amber-500/30"; }
+      else if (d.lux >= 2500)    { skyEmoji = "🌤️"; skyLabel = "Cerah Berawan";  skyShort = "BERAWAN"; skyBadgeCls = "bg-sky-500/15 text-sky-400 border border-sky-500/30"; }
+      else if (d.lux >= 150)     { skyEmoji = "☁️"; skyLabel = "Mendung";        skyShort = "MENDUNG"; skyBadgeCls = "bg-slate-700 text-slate-200"; }
 
       document.getElementById("weatherEmoji").textContent = skyEmoji;
       document.getElementById("weatherText").textContent  = skyShort;
-      document.getElementById("topTempBadge").textContent = `${d.temp.toFixed(1)}°C`;
+      document.getElementById("topTempBadge").textContent = isOffline ? "--°C" : `${d.temp.toFixed(1)}°C`;
       document.getElementById("skyIconBig").textContent   = skyEmoji;
       document.getElementById("skyTitleBig").textContent  = skyLabel;
       const skyBadgeEl = document.getElementById("skyConditionBadge");
       skyBadgeEl.textContent = skyShort;
       skyBadgeEl.className = `text-[10px] font-mono font-bold px-2 py-0.5 rounded ${skyBadgeCls}`;
 
-      const luxPctVal = Math.min(100, Math.max(0, (d.lux / 80000) * 100));
-      document.getElementById("cockpitLuxVal").textContent = d.lux >= 1000 ? d.lux.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : d.lux.toFixed(1);
+      const luxPctVal = isOffline ? 0 : Math.min(100, Math.max(0, (d.lux / 80000) * 100));
+      document.getElementById("cockpitLuxVal").textContent = isOffline ? "0.0" : (d.lux >= 1000 ? d.lux.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) : d.lux.toFixed(1));
       document.getElementById("cockpitLuxPct").textContent = `${luxPctVal.toFixed(1)}%`;
       document.getElementById("cockpitLuxBar").style.width = `${luxPctVal.toFixed(1)}%`;
-      document.getElementById("cockpitTempVal").textContent = `${d.temp.toFixed(2)} °C`;
-      document.getElementById("cockpitMaxLux").textContent = `${Math.round(Math.max(todayExtremes.maxLux, d.lux)).toLocaleString("id-ID")} lx`;
+      document.getElementById("cockpitTempVal").textContent = isOffline ? "0.00 °C" : `${d.temp.toFixed(2)} °C`;
+      document.getElementById("cockpitMaxLux").textContent = `${Math.round(Math.max(todayExtremes.maxLux, isOffline ? 0 : d.lux)).toLocaleString("id-ID")} lx`;
 
       const pvV = d.pv.v, pvI = d.pv.i, pvP = d.pv.p;
       const mpptV = d.mppt.v, mpptI = d.mppt.i, mpptP = d.mppt.p;
       const battV = d.batt.v, battI = d.batt.i, battP = d.batt.p;
       const loadV = d.load.v, loadI = d.load.i, loadP = d.load.p;
 
-      const pvActive = pvP > 0.15, mpptActive = mpptP > 0.15, loadActive = loadP > 0.15;
+      const pvActive = !isOffline && pvP > 0.15, mpptActive = !isOffline && mpptP > 0.15, loadActive = !isOffline && loadP > 0.15;
       const absBattP = Math.abs(battP);
-      const isCharging = battI < -0.015, isDischarging = battI > 0.015;
-      const faultMpptNoPv = mpptP > 0.5 && pvP < 0.2;
-      const faultPvNoMppt = pvP > 2.0 && mpptP < 0.1;
-      const effPct = (pvP > 0.3 && !faultMpptNoPv) ? Math.min(100, Math.max(0, (mpptP / pvP) * 100)) : 0;
-      const soc = estimateLiFePO4SoC(battV);
+      const isCharging = !isOffline && battI < -0.015, isDischarging = !isOffline && battI > 0.015;
+      const faultMpptNoPv = !isOffline && mpptP > 0.5 && pvP < 0.2;
+      const faultPvNoMppt = !isOffline && pvP > 2.0 && mpptP < 0.1;
+      const effPct = (!isOffline && pvP > 0.3 && !faultMpptNoPv) ? Math.min(100, Math.max(0, (mpptP / pvP) * 100)) : 0;
+      const soc = isOffline ? 0 : estimateLiFePO4SoC(battV);
 
-      // KPIs synced to Today Cloud extremes
+      // KPIs synced to Today Cloud extremes (peak tetap dari Cloud; live menjadi 0 saat alat mati)
       document.getElementById("kpiPvP").textContent = pvP.toFixed(2);
       document.getElementById("kpiMpptP").textContent = `${mpptP.toFixed(2)}W`;
       document.getElementById("kpiPeakPv").textContent = `${Math.max(todayExtremes.peakPv, pvP).toFixed(2)} W`;
-      document.getElementById("kpiEff").textContent = faultMpptNoPv ? "BUS ON" : `${effPct.toFixed(1)}%`;
+      document.getElementById("kpiEff").textContent = isOffline ? "OFF" : faultMpptNoPv ? "BUS ON" : `${effPct.toFixed(1)}%`;
 
       document.getElementById("kpiBattV").textContent = battV.toFixed(2);
-      document.getElementById("kpiBattSoc").textContent = battV > 1 ? `~${soc}%` : "--%";
+      document.getElementById("kpiBattSoc").textContent = (!isOffline && battV > 1) ? `~${soc}%` : "--%";
       const socBar = document.getElementById("kpiBattSocBar");
-      socBar.style.width = `${battV > 1 ? soc : 0}%`;
-      socBar.className = `h-full rounded-full transition-all duration-500 ${soc <= 20 ? "bg-rose-400" : soc <= 50 ? "bg-amber-400" : "bg-emerald-400"}`;
+      socBar.style.width = `${(!isOffline && battV > 1) ? soc : 0}%`;
+      socBar.className = `h-full rounded-full transition-all duration-500 ${isOffline ? "bg-slate-600" : soc <= 20 ? "bg-rose-400" : soc <= 50 ? "bg-amber-400" : "bg-emerald-400"}`;
 
       const battPill = document.getElementById("kpiBattStatusPill");
-      if (isCharging) {
+      if (isOffline) {
+        battPill.textContent = "OFFLINE";
+        battPill.className = "px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-rose-500/15 text-rose-400 border border-rose-500/35";
+      } else if (isCharging) {
         battPill.textContent = `CHARGING +${absBattP.toFixed(1)}W`;
         battPill.className = "px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/40";
       } else if (isDischarging) {
@@ -2634,33 +2814,35 @@
       document.getElementById("kpiLoadP").textContent = loadP.toFixed(2);
 
       // Gauges
-      updateDialGauge("pv", pvP);
-      updateDialGauge("mppt", mpptP, "#14b8a6");
-      updateDialGauge("batt", battV, battV > 1 && battV < 11.6 ? "#ef4444" : isDischarging ? "#fb923c" : "#10b981");
-      updateDialGauge("load", loadP);
-      updateDialGauge("eff", effPct, "#06b6d4");
-      updateDialGauge("temp", d.temp, d.temp >= 58 ? "#ef4444" : d.temp >= 42 ? "#f59e0b" : "#38bdf8");
+      updateDialGauge("pv", pvP, isOffline ? "#475569" : null);
+      updateDialGauge("mppt", mpptP, isOffline ? "#475569" : "#14b8a6");
+      updateDialGauge("batt", battV, isOffline ? "#475569" : (battV > 1 && battV < 11.6 ? "#ef4444" : isDischarging ? "#fb923c" : "#10b981"));
+      updateDialGauge("load", loadP, isOffline ? "#475569" : null);
+      updateDialGauge("eff", effPct, isOffline ? "#475569" : "#06b6d4");
+      updateDialGauge("temp", d.temp, isOffline ? "#475569" : (d.temp >= 58 ? "#ef4444" : d.temp >= 42 ? "#f59e0b" : "#38bdf8"));
 
-      renderChannelStackAndTable(d, faultMpptNoPv);
+      renderChannelStackAndTable(d, faultMpptNoPv, isOffline);
 
       // Compact SVG Flow Update
-      const pvPct = Math.min(100, Math.max(0, (pvP / 50) * 100));
+      const pvPct = isOffline ? 0 : Math.min(100, Math.max(0, (pvP / 50) * 100));
       document.getElementById("svgPvP").textContent  = `${pvP.toFixed(2)} W`;
       document.getElementById("svgPvVI").textContent = `${pvV.toFixed(2)}V • ${pvI.toFixed(3)}A`;
       document.getElementById("pvCapBar").setAttribute("width", ((pvPct / 100) * 124).toFixed(1));
       const luxShort = d.lux >= 1000 ? `${(d.lux / 1000).toFixed(1)}k lx` : `${d.lux.toFixed(1)} lx`;
       document.getElementById("svgLux").textContent  = `☀ ${luxShort}`;
-      document.getElementById("svgTemp").textContent = `🌡 ${d.temp.toFixed(1)} °C`;
+      document.getElementById("svgTemp").textContent = isOffline ? "🌡 -- °C" : `🌡 ${d.temp.toFixed(1)} °C`;
 
       setPipeRail("railPvMppt", pvActive, "#f59e0b");
       setParticleGroup("particles-pv", pvActive);
       if (pvActive) updateParticleSpeed("anim-pv", pvP, 1.1);
-      setPillStyle("pillPvBg", "flowValPv", pvActive ? `${pvP.toFixed(1)}W` : "IDLE", pvActive, "#fbbf24", "#f59e0b");
+      setPillStyle("pillPvBg", "flowValPv", isOffline ? "OFF" : (pvActive ? `${pvP.toFixed(1)}W` : "IDLE"), pvActive, "#fbbf24", "#f59e0b");
 
       document.getElementById("svgMpptP").textContent  = `${mpptP.toFixed(2)} W`;
       document.getElementById("svgMpptVI").textContent = `${mpptV.toFixed(2)}V • ${mpptI.toFixed(3)}A`;
       const effEl = document.getElementById("svgEff"), effBg = document.getElementById("svgEffBg");
-      if (faultMpptNoPv) {
+      if (isOffline) {
+        effEl.textContent = "OFFLINE"; effEl.setAttribute("fill", "#94a3b8"); effBg.setAttribute("stroke", "#334155");
+      } else if (faultMpptNoPv) {
         effEl.textContent = "Bus Aktif (No PV)"; effEl.setAttribute("fill", "#38bdf8"); effBg.setAttribute("stroke", "#0369a1");
       } else if (pvP > 0.3) {
         effEl.textContent = `Eff: ${effPct.toFixed(1)}%`; effEl.setAttribute("fill", "#2dd4bf"); effBg.setAttribute("stroke", "#0f766e");
@@ -2672,16 +2854,20 @@
       setParticleGroup("particles-mppt", mpptActive);
       if (mpptActive) updateParticleSpeed("anim-mppt", mpptP, 0.9);
 
-      const activeVoltages = [mpptV > 1 ? mpptV : 0, battV > 1 ? battV : 0, loadV > 1 ? loadV : 0].filter(v => v > 0);
-      const busV = activeVoltages.length ? activeVoltages.reduce((a, b) => a + b, 0) / activeVoltages.length : 0;
-      document.getElementById("svgBusV").textContent = `${busV.toFixed(1)}V`;
+      const busInfo = isOffline ? { busV: 0, spreadV: 0, refLabel: "OFFLINE" } : computeBusVoltageInfo(d);
+      document.getElementById("svgBusV").textContent = `${busInfo.busV.toFixed(2)}V`;
 
       document.getElementById("svgBattP").textContent   = `${absBattP.toFixed(2)} W`;
       document.getElementById("svgBattVI").textContent  = `${battV.toFixed(2)}V • ${battI >= 0 ? "+" : ""}${battI.toFixed(3)}A`;
-      document.getElementById("svgBattSoc").textContent = battV > 1 ? `SoC ~${soc}%` : "SoC --%";
+      document.getElementById("svgBattSoc").textContent = (!isOffline && battV > 1) ? `SoC ~${soc}%` : "SoC --%";
       const battStateEl = document.getElementById("svgBattState"), battBgEl = document.getElementById("svgBattBadgeBg");
       let battActive = false;
-      if (isCharging) {
+      if (isOffline) {
+        setPipeRail("railBusBatt", false);
+        setParticleGroup("particles-batt-chg", false); setParticleGroup("particles-batt-dis", false);
+        battStateEl.textContent = "OFFLINE"; battStateEl.setAttribute("fill", "#fda4af"); battBgEl.setAttribute("fill", "#4c0519");
+        setPillStyle("pillBattBg", "flowBattDir", "OFF", false);
+      } else if (isCharging) {
         battActive = true;
         setPipeRail("railBusBatt", true, "#10b981");
         setParticleGroup("particles-batt-chg", true); setParticleGroup("particles-batt-dis", false);
@@ -2702,7 +2888,7 @@
         setPillStyle("pillBattBg", "flowBattDir", "STANDBY", false);
       }
 
-      const loadPct = Math.min(100, Math.max(0, (loadP / 50) * 100));
+      const loadPct = isOffline ? 0 : Math.min(100, Math.max(0, (loadP / 50) * 100));
       document.getElementById("svgLoadP").textContent   = `${loadP.toFixed(2)} W`;
       document.getElementById("svgLoadVI").textContent  = `${loadV.toFixed(2)}V • ${loadI.toFixed(3)}A`;
       document.getElementById("svgLoadPct").textContent = `${loadPct.toFixed(0)}% / 50W`;
@@ -2710,19 +2896,22 @@
       setPipeRail("railBusLoad", loadActive, "#a855f7");
       setParticleGroup("particles-load", loadActive);
       if (loadActive) updateParticleSpeed("anim-load", loadP, 1.2);
-      setPillStyle("pillLoadBg", "flowValLoad", loadActive ? `${loadP.toFixed(1)}W` : "IDLE", loadActive, "#c084fc", "#a855f7");
+      setPillStyle("pillLoadBg", "flowValLoad", isOffline ? "OFF" : (loadActive ? `${loadP.toFixed(1)}W` : "IDLE"), loadActive, "#c084fc", "#a855f7");
 
       // System State Pill + Alarm History
       const iIn = (mpptI > 0 ? mpptI : 0) + (isDischarging ? battI : 0);
       const iOut = (loadI > 0 ? loadI : 0) + (isCharging ? Math.abs(battI) : 0);
       const iDiff = iIn - iOut;
-      const anyFlow = mpptActive || battActive || loadActive;
+      const anyFlow = !isOffline && (mpptActive || battActive || loadActive);
 
       const alarms = [];
-      if (faultMpptNoPv) alarms.push({ code: "ALM-01", msg: `MPPT Output ${mpptP.toFixed(2)}W aktif saat PV ${pvP.toFixed(2)}W (${d.lux.toFixed(1)} lx)` });
-      if (faultPvNoMppt) alarms.push({ code: "ALM-02", msg: `PV ${pvP.toFixed(2)}W namun MPPT Output ${mpptP.toFixed(2)}W` });
-      if (anyFlow && Math.abs(iDiff) > 0.25) alarms.push({ code: "ALM-03", msg: `Selisih KCL DC Bus ${iDiff >= 0 ? "+" : ""}${iDiff.toFixed(3)} A` });
-      if (battV > 1.0 && battV < 11.6) alarms.push({ code: "ALM-04", msg: `Tegangan LiFePO4 rendah (${battV.toFixed(2)} V)` });
+      if (!isOffline) {
+        if (faultMpptNoPv) alarms.push({ code: "ALM-01", msg: `MPPT Output ${mpptP.toFixed(2)}W aktif saat PV ${pvP.toFixed(2)}W (${d.lux.toFixed(1)} lx)` });
+        if (faultPvNoMppt) alarms.push({ code: "ALM-02", msg: `PV ${pvP.toFixed(2)}W namun MPPT Output ${mpptP.toFixed(2)}W` });
+        if (anyFlow && Math.abs(iDiff) > 0.25) alarms.push({ code: "ALM-03", msg: `Selisih KCL DC Bus ${iDiff >= 0 ? "+" : ""}${iDiff.toFixed(3)} A` });
+        if (battV > 1.0 && battV < 11.6) alarms.push({ code: "ALM-04", msg: `Tegangan LiFePO4 rendah (${battV.toFixed(2)} V)` });
+        if (busInfo.spreadV > 0.15) alarms.push({ code: "ALM-05", msg: `Selisih tegangan DC Bus ${busInfo.spreadV.toFixed(2)}V (MPPT ${mpptV.toFixed(2)}V, Batt ${battV.toFixed(2)}V, Load ${loadV.toFixed(2)}V) — cek GND/kalibrasi INA219 di ESP32` });
+      }
 
       const currentCodes = new Set(alarms.map(a => a.code));
       let logChanged = false;
@@ -2737,7 +2926,7 @@
       if (logChanged || alarmHistory.length === 0) renderAlarmHistoryTable();
 
       const alertPill = document.getElementById("flowAlertPill"), alertPillText = document.getElementById("flowAlertPillText");
-      if (alarms.length > 0) {
+      if (!isOffline && alarms.length > 0) {
         alertPill.classList.remove("hidden");
         alertPillText.textContent = `${alarms[0].code} (${alarms.length})`;
       } else {
@@ -2745,7 +2934,10 @@
       }
 
       const statePill = document.getElementById("hmiSystemStatePill"), stateTxt = document.getElementById("hmiSystemStateText"), scanLed = document.getElementById("hmiScanLed");
-      if (pvActive && isCharging) {
+      if (isOffline) {
+        statePill.className = "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider bg-rose-500/15 text-rose-300 border border-rose-500/40";
+        stateTxt.textContent = "ALAT OFFLINE • TIDAK AKTIF"; scanLed.className = "w-1.5 h-1.5 rounded-full bg-rose-500";
+      } else if (pvActive && isCharging) {
         statePill.className = "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-300 border border-emerald-500/40";
         stateTxt.textContent = "LIVE • SOLAR + CHARGE"; scanLed.className = "scan-led w-1.5 h-1.5 rounded-full bg-emerald-400";
       } else if (pvActive) {
@@ -2762,7 +2954,7 @@
         stateTxt.textContent = "LIVE • STANDBY"; scanLed.className = "scan-led w-1.5 h-1.5 rounded-full bg-zinc-400";
       }
 
-      renderInspectorBar(d);
+      renderInspectorBar(d, isOffline);
     }
 
     // ════════════════════════════════════════
@@ -2874,11 +3066,34 @@
       localStorage.setItem(KEY_MQTT_CFG, JSON.stringify({brokerUrl, username, password, topic}));
       setStatusUI("Connecting");
 
+      const statusTopic = `${topic}/status`;
       client = mqtt.connect(brokerUrl, { username, password, keepalive:30, reconnectPeriod:2500, connectTimeout:10000, clean:true });
-      client.on("connect", () => { setStatusUI("Connected"); client.subscribe(topic); if (!isAuto) showToast("Terhubung ke HiveMQ Cloud"); });
+      client.on("connect", () => {
+        setStatusUI("Connected");
+        client.subscribe([topic, statusTopic]);
+        if (!isAuto) showToast("Terhubung ke HiveMQ Cloud");
+      });
       client.on("reconnect", () => { if (!manualDisconnect) setStatusUI("Connecting"); });
-      client.on("message", (_t, payload) => { try { handleIncomingTelemetry(JSON.parse(payload.toString())); } catch(err) { console.error("JSON Parse Error:",err); } });
-      client.on("close", () => { setStatusUI(manualDisconnect?"Disconnected":"Connecting"); });
+      client.on("message", (recvTopic, payload) => {
+        if (recvTopic === statusTopic) {
+          const st = payload.toString().trim().toLowerCase();
+          mqttLwtStatus = (st === "offline" || st === "online") ? st : null;
+          if (mqttLwtStatus === "offline") {
+            lastMqttPacketAtMs = 0;
+            hasLiveMqttPacket = false;
+            syncDeviceLiveDisplay();
+          }
+          return;
+        }
+        try { handleIncomingTelemetry(JSON.parse(payload.toString())); } catch(err) { console.error("JSON Parse Error:",err); }
+      });
+      client.on("close", () => {
+        setStatusUI(manualDisconnect?"Disconnected":"Connecting");
+        if (manualDisconnect) {
+          lastMqttPacketAtMs = 0;
+          syncDeviceLiveDisplay();
+        }
+      });
       client.on("error", () => { if (manualDisconnect) setStatusUI("Disconnected"); });
     }
 
@@ -2893,10 +3108,13 @@
     function handleIncomingTelemetry(rawD) {
       const d = normalizeTelemetry(rawD);
       if (!d) return;
+      lastMqttPacketAtMs = Date.now();
+      mqttLwtStatus = "online";
       hasLiveMqttPacket = true;
       lastLiveTelemetry = d;
+      lastDeviceSeenTs = d.ts;
       updateSessionStats(d);
-      renderPowerFlowUI(d);
+      syncDeviceLiveDisplay();
       try { localStorage.setItem(KEY_LAST_TELEM, JSON.stringify(d)); } catch {}
 
       if (!liveRecentRows.some((r) => r.ts === d.ts)) {
@@ -3111,14 +3329,8 @@
       document.getElementById("chkSyncApi").checked = syncPref===null ? true : syncPref==="1";
 
       selectHmiNode("bus");
-
-      const lastTelem = localStorage.getItem(KEY_LAST_TELEM);
-      if (lastTelem) {
-        try {
-          const parsedLast = normalizeTelemetry(JSON.parse(lastTelem));
-          if (parsedLast) { lastLiveTelemetry = parsedLast; renderPowerFlowUI(parsedLast); }
-        } catch {}
-      }
+      // Mulai dari kondisi nol/menunggu (jangan tampilkan cache lama sebagai data live saat alat mati)
+      syncDeviceLiveDisplay();
 
       db = await openIDB();
       const storedRows = await idbGetAll();
@@ -3141,6 +3353,11 @@
       connectMqtt(true);
       await loadCloudSummary(false);
       await loadDailyStats(false);
+
+      // Watchdog heartbeat tiap 2 detik: jika alat mati/kehabisan baterai > 18 detik tanpa paket, otomatis turun ke 0 / OFFLINE
+      setInterval(() => {
+        syncDeviceLiveDisplay();
+      }, 2000);
 
       setInterval(async () => {
         await flushApiQueue(false);
