@@ -262,7 +262,7 @@
           <div class="w-1 h-6 rounded-full bg-gradient-to-b from-teal-400 to-amber-400 shrink-0"></div>
           <div class="min-w-0">
             <h1 id="pageTitle" class="font-bold text-sm md:text-base txt-main truncate transition-opacity duration-200">Monitoring Cockpit</h1>
-            <p id="topDateSub" class="text-[10px] font-mono txt-muted hidden sm:block">Memuat telemetri live...</p>
+            <p id="topDateSub" class="text-[10px] font-mono txt-muted hidden sm:block truncate">Memuat telemetri live...</p>
           </div>
         </div>
 
@@ -654,7 +654,7 @@
                     <span class="w-2 h-2 rounded-full bg-amber-400"></span>
                     Live PV vs MPPT (W)
                   </span>
-                  <span class="text-[10px] font-mono txt-muted">Terbaru</span>
+                  <span id="cockpitMiniSub1" class="text-[10px] font-mono txt-muted">Terbaru</span>
                 </div>
                 <div class="h-32 relative flex-1"><canvas id="cockpitPvChart"></canvas></div>
               </div>
@@ -665,7 +665,7 @@
                     <span class="w-2 h-2 rounded-full bg-purple-400"></span>
                     Live Baterai vs Beban (W)
                   </span>
-                  <span class="text-[10px] font-mono txt-muted">Terbaru</span>
+                  <span id="cockpitMiniSub2" class="text-[10px] font-mono txt-muted">Terbaru</span>
                 </div>
                 <div class="h-32 relative flex-1"><canvas id="cockpitLoadChart"></canvas></div>
               </div>
@@ -906,10 +906,15 @@
               </div>
 
               <div class="flex flex-wrap items-center gap-2">
-                <select id="chartRangeMode" onchange="renderChartsForDate(selectedChartDate)"
+                <select id="chartRangeMode" onchange="renderChartsForDate(selectedChartDate, true)"
                   class="cockpit-input text-xs font-mono px-2.5 py-1.5 rounded-lg" title="Rentang Sumbu X">
                   <option value="auto">Zoom Jam Aktif</option>
                   <option value="full">24 Jam Penuh</option>
+                </select>
+                <select id="chartSmoothMode" onchange="onChartSmoothChange()"
+                  class="cockpit-input text-xs font-mono px-2.5 py-1.5 rounded-lg" title="Mode Kehalusan Kurva">
+                  <option value="smooth5">Kurva: Halus (5m)</option>
+                  <option value="raw">Kurva: Detail (1m)</option>
                 </select>
                 <span id="chartModeBadge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                   ● Live
@@ -1281,15 +1286,17 @@
     const KEY_RECORD_PREF   = "barokah_jaya_record_pref_v1";
     const KEY_SYNC_PREF     = "barokah_jaya_sync_pref_v1";
     const KEY_THEME_PREF    = "barokah_jaya_theme_v1";
+    const KEY_SMOOTH_PREF   = "barokah_jaya_smooth_pref_v1";
 
     const PLN_RP_PER_KWH = 1444.70;
     const CO2_KG_PER_KWH = 0.85;
     const DEVICE_MQTT_TIMEOUT_MS = 18000;
     const DEVICE_CLOUD_FRESH_MS  = 65000;
 
-    const IDB_NAME  = "BarokahJayaPLTS_DB";
-    const IDB_VER   = 1;
-    const IDB_STORE = "telemetry";
+    const IDB_NAME     = "BarokahJayaPLTS_DB";
+    const IDB_VER      = 1;
+    const IDB_STORE    = "telemetry";
+    const IDB_MAX_ROWS = 3000;
 
     let db = null;
     let client = null;
@@ -1323,6 +1330,8 @@
 
     let selectedEnergyDate = getLocalDateStr();
     let selectedChartDate = getLocalDateStr();
+    let lastKnownWibDate = getLocalDateStr();
+    let lastGrafikLiveRenderMs = 0;
     let dailyHistory = {};
 
     let energyAcc = { pv: 0, mppt: 0, battCharge: 0, battDischarge: 0, load: 0 };
@@ -1521,7 +1530,7 @@
         if (sDot) sDot.className = "w-2 h-2 rounded-full bg-rose-500 shrink-0";
         if (sTxt) sTxt.textContent = state.via === "INIT" ? "Menunggu data alat..." : "ESP32-S3 Mati / Offline";
 
-        const nowTime = new Date().toTimeString().slice(0, 8);
+        const nowTime = getWibTimeStr();
         if (isDeviceCurrentlyOnline || (!hasShownInitialOfflineLog && state.via !== "INIT")) {
           hasShownInitialOfflineLog = true;
           const seenInfo = lastDeviceSeenTs ? ` • Terakhir: ${lastDeviceSeenTs} WIB` : "";
@@ -1559,10 +1568,25 @@
     }
 
     function getLocalDateStr(dateObj = new Date()) {
-      const y = dateObj.getFullYear();
-      const m = String(dateObj.getMonth() + 1).padStart(2, "0");
-      const d = String(dateObj.getDate()).padStart(2, "0");
-      return `${y}-${m}-${d}`;
+      const baseMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
+      const wibMs = (Number.isFinite(baseMs) ? baseMs : Date.now()) + 7 * 3600000;
+      return new Date(wibMs).toISOString().slice(0, 10);
+    }
+
+    function getWibTimeStr(dateObj = new Date()) {
+      const baseMs = dateObj instanceof Date ? dateObj.getTime() : Number(dateObj);
+      const wibMs = (Number.isFinite(baseMs) ? baseMs : Date.now()) + 7 * 3600000;
+      return new Date(wibMs).toISOString().slice(11, 19);
+    }
+
+    function syncWibMidnightRollover() {
+      const today = getLocalDateStr();
+      if (today === lastKnownWibDate) return false;
+      const prev = lastKnownWibDate;
+      lastKnownWibDate = today;
+      if (selectedEnergyDate === prev) selectedEnergyDate = today;
+      if (selectedChartDate === prev) selectedChartDate = today;
+      return true;
     }
 
     function parseTimestamp(tsStr) {
@@ -1572,12 +1596,13 @@
         if (/^\d{4}-\d{2}-\d{2}$/.test(datePart) && !isNaN(hh) && !isNaN(mm)) {
           const sec = isNaN(ss) ? 0 : ss;
           const x = Number((hh + mm / 60 + sec / 3600).toFixed(4));
-          const ms = Date.parse(`${datePart}T${String(hh).padStart(2,"0")}:${String(mm).padStart(2,"0")}:${String(sec).padStart(2,"0")}`);
+          const ms = Date.parse(`${datePart}T${String(hh).padStart(2,"0")}:${String(mm).padStart(2,"0")}:${String(sec).padStart(2,"0")}+07:00`);
           return { dateStr: datePart, x, m: hh * 60 + mm, ms: isNaN(ms) ? Date.now() : ms };
         }
       }
       const now = new Date();
-      const hh = now.getHours(), mm2 = now.getMinutes(), ss = now.getSeconds();
+      const timeStr = getWibTimeStr(now);
+      const [hh, mm2, ss] = timeStr.split(":").map(Number);
       return { dateStr: getLocalDateStr(now), x: Number((hh + mm2/60 + ss/3600).toFixed(4)), m: hh*60+mm2, ms: now.getTime() };
     }
 
@@ -1622,15 +1647,55 @@
         } catch { resolve(); }
       });
     }
-    function idbGetAll() {
+    function idbGetAll(maxRows = IDB_MAX_ROWS) {
       return new Promise((resolve) => {
         if (!db) return resolve([]);
         try {
           const tx = db.transaction(IDB_STORE,"readonly");
-          const req = tx.objectStore(IDB_STORE).getAll();
-          req.onsuccess = () => resolve(req.result||[]);
-          req.onerror   = () => resolve([]);
+          const store = tx.objectStore(IDB_STORE);
+          const out = [];
+          const req = store.openCursor(null, "prev");
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (cursor && out.length < maxRows) {
+              out.push(cursor.value);
+              cursor.continue();
+            } else {
+              resolve(out.reverse());
+            }
+          };
+          req.onerror = () => resolve([]);
         } catch { resolve([]); }
+      });
+    }
+    function idbPrune(maxRows = IDB_MAX_ROWS) {
+      return new Promise((resolve) => {
+        if (!db) return resolve();
+        try {
+          const tx = db.transaction(IDB_STORE, "readwrite");
+          const store = tx.objectStore(IDB_STORE);
+          const cntReq = store.count();
+          cntReq.onsuccess = () => {
+            const total = Number(cntReq.result || 0);
+            if (total <= maxRows) return resolve();
+            let toSkip = maxRows;
+            const curReq = store.openCursor(null, "prev");
+            curReq.onsuccess = (e) => {
+              const cur = e.target.result;
+              if (!cur) return resolve();
+              toSkip--;
+              if (toSkip > 0) {
+                cur.continue();
+              } else {
+                const cutoffKey = cur.key;
+                if (cutoffKey) store.delete(IDBKeyRange.upperBound(cutoffKey, true));
+                resolve();
+              }
+            };
+            curReq.onerror = () => resolve();
+          };
+          cntReq.onerror = () => resolve();
+        } catch { resolve(); }
       });
     }
     function idbClear() {
@@ -1677,6 +1742,7 @@
     }
 
     async function loadCloudSummary(showNotify = false) {
+      const rolledOver = syncWibMidnightRollover();
       const today = getLocalDateStr();
       try {
         const res  = await fetch(`/api/telemetry?mode=summary&date=${encodeURIComponent(today)}`,{ cache:"no-store" });
@@ -1697,6 +1763,7 @@
         cloudBaseToday = Number(json.todayCount||0);
 
         cloudChartTodayPoints = [];
+        dailyHistory[today] = new Map();
         if (Array.isArray(json.chartToday)) {
           for (const pt of json.chartToday) {
             const c = normalizeTelemetry(pt);
@@ -1707,31 +1774,36 @@
           }
           cloudChartDateCache.set(today, cloudChartTodayPoints);
         }
+        const chartTodayLastTs = cloudChartTodayPoints.length > 0
+          ? cloudChartTodayPoints[cloudChartTodayPoints.length - 1].ts
+          : "";
 
         if (Array.isArray(json.latest)) {
           cloudLatestRows = json.latest.map(normalizeTelemetry).filter(Boolean);
           cloudTableCache.set("ALL", cloudLatestRows.slice().reverse());
-          if (cloudLatestRows.length > 0) {
-            for (const r of cloudLatestRows) {
-              if (!liveRecentRows.some((lr) => lr.ts === r.ts)) {
-                liveRecentRows.push(r);
-              }
+          const newestCloudTs = cloudLatestRows.length > 0 ? cloudLatestRows[cloudLatestRows.length - 1].ts : "";
+          const liveTail = liveRecentRows.filter((r) => newestCloudTs ? r.ts > newestCloudTs : false);
+          const mergedMap = new Map();
+          for (const r of cloudLatestRows) mergedMap.set(r.ts, r);
+          for (const r of liveTail) {
+            mergedMap.set(r.ts, r);
+            if (r.ts.startsWith(today) && (!chartTodayLastTs || r.ts > chartTodayLastTs)) {
+              upsertHistoryPoint(r);
             }
-            liveRecentRows.sort((a, b) => a.ts.localeCompare(b.ts));
-            if (liveRecentRows.length > 240) liveRecentRows = liveRecentRows.slice(-240);
+          }
+          liveRecentRows = Array.from(mergedMap.values()).sort((a, b) => a.ts.localeCompare(b.ts));
+          if (liveRecentRows.length > 240) liveRecentRows = liveRecentRows.slice(-240);
 
-            await mergeIncomingBatch(cloudLatestRows, false);
-            const newest = cloudLatestRows[cloudLatestRows.length - 1];
-            if (newest) {
-              lastCloudLatestRow = newest;
-              lastDeviceSeenTs = newest.ts;
-              updateCockpitMiniCharts();
-            }
+          const newest = cloudLatestRows[cloudLatestRows.length - 1];
+          if (newest) {
+            lastCloudLatestRow = newest;
+            lastDeviceSeenTs = newest.ts;
           } else {
             lastCloudLatestRow = null;
           }
         }
         syncDeviceLiveDisplay();
+        updateCockpitMiniCharts();
 
         recomputeTodayExtremes();
         syncAccDateDropdown();
@@ -1744,7 +1816,12 @@
 
         updateDatasetStatsUI();
         renderTable();
-        renderChartsForDate(selectedChartDate);
+        if (rolledOver || selectedChartDate === today || getPointsForDate(selectedChartDate).length === 0) {
+          renderChartsForDate(selectedChartDate, false);
+        } else {
+          renderSavedDateChips();
+        }
+        if (rolledOver) await loadDailyStats(false);
         if (showNotify) showToast(`Sinkron Supabase OK (${cloudBaseTotal.toLocaleString("id-ID")} baris)`);
       } catch {
         setCloudUI(false, "Mode Offline / Lokal");
@@ -1761,10 +1838,12 @@
         if (p.lux > maxLux) maxLux = p.lux;
       }
       todayExtremes = { peakPv, peakMppt, maxLux };
-      if (lastRenderedTelemetry) {
-        document.getElementById("kpiPeakPv").textContent = `${Math.max(peakPv, lastRenderedTelemetry.pv.p).toFixed(2)} W`;
-        document.getElementById("cockpitMaxLux").textContent = `${Math.round(Math.max(maxLux, lastRenderedTelemetry.lux)).toLocaleString("id-ID")} lx`;
-      }
+      const livePv  = isDeviceCurrentlyOnline && lastRenderedTelemetry ? lastRenderedTelemetry.pv.p : 0;
+      const liveLux = isDeviceCurrentlyOnline && lastRenderedTelemetry ? lastRenderedTelemetry.lux : 0;
+      const elPeak = document.getElementById("kpiPeakPv");
+      const elLux  = document.getElementById("cockpitMaxLux");
+      if (elPeak) elPeak.textContent = `${Math.max(peakPv, livePv).toFixed(2)} W`;
+      if (elLux)  elLux.textContent  = `${Math.round(Math.max(maxLux, liveLux)).toLocaleString("id-ID")} lx`;
     }
 
     function syncAccDateDropdown() {
@@ -1972,12 +2051,38 @@
       if (!map) return [];
       return Array.from(map.values()).sort((a,b) => a.x-b.x);
     }
-    function buildSeriesWithGaps(points, field) {
+    const CHART_GAP_HOURS = 0.12;
+    function computeSmoothedValues(points, field, radius = 2) {
+      if (radius <= 0 || points.length < 3) return points.map((p) => p[field]);
+      const out = new Array(points.length);
+      for (let i = 0; i < points.length; i++) {
+        let sum = 0;
+        let weightSum = 0;
+        const xi = points[i].x;
+        for (let k = Math.max(0, i - radius); k <= Math.min(points.length - 1, i + radius); k++) {
+          if (Math.abs(points[k].x - xi) > CHART_GAP_HOURS) continue;
+          let crossesGap = false;
+          const s0 = Math.min(i, k), s1 = Math.max(i, k);
+          for (let s = s0; s < s1; s++) {
+            if (points[s + 1].x - points[s].x > CHART_GAP_HOURS) { crossesGap = true; break; }
+          }
+          if (crossesGap) continue;
+          const w = radius + 1 - Math.abs(k - i);
+          sum += Number(points[k][field] || 0) * w;
+          weightSum += w;
+        }
+        out[i] = weightSum > 0 ? Number((sum / weightSum).toFixed(2)) : points[i][field];
+      }
+      return out;
+    }
+
+    function buildSeriesWithGaps(points, field, useSmooth = false) {
+      const vals = useSmooth ? computeSmoothedValues(points, field, 2) : points.map((p) => p[field]);
       const out = [];
       for (let i = 0; i < points.length; i++) {
-        if (i > 0 && points[i].x - points[i-1].x > 0.25)
-          out.push({ x: Number((points[i-1].x+0.01).toFixed(4)), y: null });
-        out.push({ x: points[i].x, y: points[i][field] });
+        if (i > 0 && points[i].x - points[i-1].x > CHART_GAP_HOURS)
+          out.push({ x: Number((points[i-1].x+0.005).toFixed(4)), y: null });
+        out.push({ x: points[i].x, y: vals[i] });
       }
       return out;
     }
@@ -2016,7 +2121,7 @@
         ...chartDefaults, animation: false,
         scales: {
           x: { ticks: { maxTicksLimit: 5, color: "#64748b", font:{ size:9, family:"JetBrains Mono" } }, grid: { display: false } },
-          y: { min: 0, suggestedMax: 15, ticks: { maxTicksLimit: 4, color: "#64748b", font:{ size:9, family:"JetBrains Mono" }, callback: v => `${v}W` }, grid: { color: "rgba(100,116,139,0.15)" } }
+          y: { suggestedMin: 0, suggestedMax: 15, ticks: { maxTicksLimit: 4, color: "#64748b", font:{ size:9, family:"JetBrains Mono" }, callback: v => `${v}W` }, grid: { color: "rgba(100,116,139,0.15)" } }
         },
         plugins: { ...chartDefaults.plugins, legend: { labels: { color: "#94a3b8", boxWidth: 8, usePointStyle: true, font:{ size: 9.5 } } } }
       }
@@ -2182,9 +2287,29 @@
     }
 
     function updateCockpitMiniCharts() {
-      const slice = liveRecentRows.slice(-60);
-      if (slice.length === 0) return;
+      const slice = liveRecentRows.slice(-120);
+      const sub1 = document.getElementById("cockpitMiniSub1");
+      const sub2 = document.getElementById("cockpitMiniSub2");
+      if (slice.length === 0) {
+        cockpitPvChart.data.labels = [];
+        cockpitPvChart.data.datasets[0].data = [];
+        cockpitPvChart.data.datasets[1].data = [];
+        cockpitPvChart.update("none");
+        cockpitLoadChart.data.labels = [];
+        cockpitLoadChart.data.datasets[0].data = [];
+        cockpitLoadChart.data.datasets[1].data = [];
+        cockpitLoadChart.update("none");
+        if (sub1) sub1.textContent = "Menunggu data";
+        if (sub2) sub2.textContent = "Menunggu data";
+        return;
+      }
       const labels = slice.map((r) => (r.ts || "").split(" ")[1] || r.ts);
+      const firstT = (labels[0] || "").slice(0, 5);
+      const lastT  = (labels[labels.length - 1] || "").slice(0, 5);
+      const tag = `${isDeviceCurrentlyOnline ? "Live" : "Cloud"} • ${firstT}–${lastT}`;
+      if (sub1) sub1.textContent = tag;
+      if (sub2) sub2.textContent = tag;
+
       cockpitPvChart.data.labels = labels;
       cockpitPvChart.data.datasets[0].data = slice.map((r) => r.pv.p);
       cockpitPvChart.data.datasets[1].data = slice.map((r) => r.mppt.p);
@@ -2261,10 +2386,17 @@
       }).join("");
     }
 
-    function renderChartsForDate(dateStr) {
+    function onChartSmoothChange() {
+      const mode = document.getElementById("chartSmoothMode")?.value || "smooth5";
+      try { localStorage.setItem(KEY_SMOOTH_PREF, mode); } catch {}
+      renderChartsForDate(selectedChartDate, true);
+    }
+
+    function renderChartsForDate(dateStr, animate = true) {
       selectedChartDate = dateStr||getLocalDateStr();
       const today = getLocalDateStr();
       const points = getPointsForDate(selectedChartDate);
+      const useSmooth = (document.getElementById("chartSmoothMode")?.value || "smooth5") !== "raw";
 
       document.getElementById("chartDatePicker").value = selectedChartDate;
       const rangeMode = document.getElementById("chartRangeMode")?.value || "auto";
@@ -2283,7 +2415,7 @@
       document.getElementById("powerChartDateLabel").textContent = dateLbl;
       document.getElementById("luxChartDateLabel").textContent   = dateLbl;
       document.getElementById("tempChartDateLabel").textContent  = dateLbl;
-      document.getElementById("chartPointCount").textContent = `${points.length} titik/menit`;
+      document.getElementById("chartPointCount").textContent = `${points.length} titik/menit • ${useSmooth ? "Halus 5m" : "Detail 1m"}`;
 
       const badge = document.getElementById("chartModeBadge");
       if (selectedChartDate === today) {
@@ -2294,7 +2426,7 @@
         badge.textContent = `Histori • ${selectedChartDate}`;
       }
 
-      // Summary stats + individual chart badges
+      // Summary stats + individual chart badges (selalu dihitung dari data asli, bukan kurva terhalus)
       const peakPv   = points.length ? Math.max(...points.map(p => p.pv)) : 0;
       const peakMppt = points.length ? Math.max(...points.map(p => p.mppt)) : 0;
       const peakLoad = points.length ? Math.max(...points.map(p => p.load)) : 0;
@@ -2324,10 +2456,10 @@
         ch.options.scales.x.ticks.stepSize = xStep;
       });
 
-      const pvSeries   = buildSeriesWithGaps(points, "pv");
-      const mpptSeries = buildSeriesWithGaps(points, "mppt");
-      const battSeries = buildSeriesWithGaps(points, "batt");
-      const loadSeries = buildSeriesWithGaps(points, "load");
+      const pvSeries   = buildSeriesWithGaps(points, "pv", useSmooth);
+      const mpptSeries = buildSeriesWithGaps(points, "mppt", useSmooth);
+      const battSeries = buildSeriesWithGaps(points, "batt", useSmooth);
+      const loadSeries = buildSeriesWithGaps(points, "load", useSmooth);
 
       chartPv24h.options.scales.y.suggestedMax   = Math.max(5, Math.ceil(peakPv * 1.2));
       chartMppt24h.options.scales.y.suggestedMax = Math.max(5, Math.ceil(peakMppt * 1.2));
@@ -2341,32 +2473,53 @@
       luxChart.options.scales.y.suggestedMax = Math.max(500, Math.ceil((maxLux * 1.15) / 500) * 500);
       tempChart.options.scales.y.suggestedMax = Math.max(40, Math.ceil((maxTemp + 5) / 5) * 5);
 
-      chartPv24h.data.datasets[0].data   = pvSeries;   chartPv24h.update();
-      chartMppt24h.data.datasets[0].data = mpptSeries; chartMppt24h.update();
-      chartBatt24h.data.datasets[0].data = battSeries; chartBatt24h.update();
-      chartLoad24h.data.datasets[0].data = loadSeries; chartLoad24h.update();
+      const updMode = animate ? undefined : "none";
+      chartPv24h.data.datasets[0].data   = pvSeries;   chartPv24h.update(updMode);
+      chartMppt24h.data.datasets[0].data = mpptSeries; chartMppt24h.update(updMode);
+      chartBatt24h.data.datasets[0].data = battSeries; chartBatt24h.update(updMode);
+      chartLoad24h.data.datasets[0].data = loadSeries; chartLoad24h.update(updMode);
 
       chartCompare24h.data.datasets[0].data = mpptSeries;
       chartCompare24h.data.datasets[1].data = loadSeries;
-      chartCompare24h.update();
+      chartCompare24h.update(updMode);
 
-      luxChart.data.datasets[0].data  = buildSeriesWithGaps(points,"lux");  luxChart.update();
-      tempChart.data.datasets[0].data = buildSeriesWithGaps(points,"temp"); tempChart.update();
+      luxChart.data.datasets[0].data  = buildSeriesWithGaps(points, "lux", useSmooth);  luxChart.update(updMode);
+      tempChart.data.datasets[0].data = buildSeriesWithGaps(points, "temp", useSmooth); tempChart.update(updMode);
       renderSavedDateChips();
     }
 
     async function selectChartDate(dateStr) {
       if (!dateStr) return;
       selectedChartDate = dateStr;
-      renderChartsForDate(dateStr);
+      if (cloudAvailable && cloudChartDateCache.has(dateStr)) {
+        const cached = cloudChartDateCache.get(dateStr) || [];
+        if (dateStr !== getLocalDateStr()) dailyHistory[dateStr] = new Map();
+        for (const c of cached) upsertHistoryPoint(c);
+      }
+      renderChartsForDate(dateStr, true);
       if (cloudAvailable) {
         try {
           const res = await fetch(`/api/telemetry?mode=chart&date=${encodeURIComponent(dateStr)}`,{cache:"no-store"});
           if (res.ok) {
             const json = await res.json();
             if (Array.isArray(json.data)) {
-              for (const pt of json.data) { const c=normalizeTelemetry(pt); if(c) upsertHistoryPoint(c); }
-              renderChartsForDate(dateStr);
+              const cleanPts = [];
+              dailyHistory[dateStr] = new Map();
+              for (const pt of json.data) {
+                const c = normalizeTelemetry(pt);
+                if (c) { upsertHistoryPoint(c); cleanPts.push(c); }
+              }
+              cloudChartDateCache.set(dateStr, cleanPts);
+              if (dateStr === getLocalDateStr()) {
+                cloudChartTodayPoints = cleanPts;
+                const lastCloudPtTs = cleanPts.length ? cleanPts[cleanPts.length - 1].ts : "";
+                for (const lr of liveRecentRows) {
+                  if (lr.ts.startsWith(dateStr) && (!lastCloudPtTs || lr.ts > lastCloudPtTs)) {
+                    upsertHistoryPoint(lr);
+                  }
+                }
+              }
+              renderChartsForDate(dateStr, false);
             }
           }
         } catch {}
@@ -2375,8 +2528,8 @@
 
     function shiftChartDate(deltaDays) {
       const [y,m,d] = selectedChartDate.split("-").map(Number);
-      const dt = new Date(y, m-1, d+deltaDays);
-      selectChartDate(getLocalDateStr(dt));
+      const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+      selectChartDate(dt.toISOString().slice(0, 10));
     }
     function goToTodayChart() { selectChartDate(getLocalDateStr()); }
 
@@ -2457,9 +2610,10 @@
         titleEl.style.opacity = "1";
         currentPage = page;
         if (page === "monitor") {
+          updateCockpitMiniCharts();
           cockpitPvChart.resize(); cockpitLoadChart.resize(); energyDonutChart.resize(); dailyBarChart.resize();
         } else if (page === "grafik") {
-          renderChartsForDate(selectedChartDate);
+          renderChartsForDate(selectedChartDate, false);
           ALL_24H_CHARTS.forEach(c => c.resize());
         } else if (page === "dataset") {
           onDatasetDateFilterChange();
@@ -3105,9 +3259,11 @@
     // ════════════════════════════════════════
     // INCOMING TELEMETRY
     // ════════════════════════════════════════
+    let idbPutCounter = 0;
     function handleIncomingTelemetry(rawD) {
       const d = normalizeTelemetry(rawD);
       if (!d) return;
+      const rolledOver = syncWibMidnightRollover();
       lastMqttPacketAtMs = Date.now();
       mqttLwtStatus = "online";
       hasLiveMqttPacket = true;
@@ -3126,20 +3282,44 @@
         }
       }
 
+      const ptDate = d.ts.slice(0, 10);
+      const isNewChartDate = !dailyHistory[ptDate];
       const pointDate = upsertHistoryPoint(d);
       if (currentPage === "grafik") {
-        if (pointDate===selectedChartDate) renderChartsForDate(selectedChartDate);
-        else renderSavedDateChips();
+        if (pointDate === selectedChartDate) {
+          const nowMs = Date.now();
+          if (rolledOver || nowMs - lastGrafikLiveRenderMs >= 3000) {
+            lastGrafikLiveRenderMs = nowMs;
+            renderChartsForDate(selectedChartDate, false);
+          }
+        } else if (isNewChartDate || rolledOver) {
+          renderSavedDateChips();
+        }
       }
 
       const isNewTimestamp = !seenTimestamps.has(d.ts);
       if (isRecording && isNewTimestamp) {
         seenTimestamps.add(d.ts);
         recordedDataset.push(d);
+        if (recordedDataset.length > IDB_MAX_ROWS) {
+          recordedDataset.splice(0, recordedDataset.length - IDB_MAX_ROWS);
+        }
+        if (seenTimestamps.size > IDB_MAX_ROWS * 2) {
+          seenTimestamps = new Set(recordedDataset.map((r) => r.ts));
+        }
         idbPutOne(d);
+        idbPutCounter++;
+        if (idbPutCounter >= 300) {
+          idbPutCounter = 0;
+          idbPrune(IDB_MAX_ROWS);
+        }
         if (cloudAvailable && document.getElementById("chkSyncApi").checked) pendingApiQueue.push(d);
         updateDatasetStatsUI();
         if (currentPage==="dataset") renderTable();
+      }
+      if (rolledOver) {
+        syncAccDateDropdown();
+        loadDailyStats(false);
       }
     }
 
@@ -3328,35 +3508,59 @@
       const syncPref = localStorage.getItem(KEY_SYNC_PREF);
       document.getElementById("chkSyncApi").checked = syncPref===null ? true : syncPref==="1";
 
+      const smoothPref = localStorage.getItem(KEY_SMOOTH_PREF);
+      const smoothSel = document.getElementById("chartSmoothMode");
+      if (smoothSel && (smoothPref === "raw" || smoothPref === "smooth5")) smoothSel.value = smoothPref;
+
       selectHmiNode("bus");
       // Mulai dari kondisi nol/menunggu (jangan tampilkan cache lama sebagai data live saat alat mati)
       syncDeviceLiveDisplay();
 
-      db = await openIDB();
-      const storedRows = await idbGetAll();
-      if (storedRows.length > 0) {
-        storedRows.sort((a,b) => a.ts.localeCompare(b.ts));
-        for (const row of storedRows) {
-          const clean = normalizeTelemetry(row);
-          if (!clean||seenTimestamps.has(clean.ts)) continue;
-          seenTimestamps.add(clean.ts); recordedDataset.push(clean); upsertHistoryPoint(clean);
-        }
-        liveRecentRows = recordedDataset.slice(-60);
-        updateCockpitMiniCharts();
-      }
-      syncAccDateDropdown();
-      updateDatasetStatsUI(); renderTable(); renderChartsForDate(selectedChartDate);
-
       const initialPage = window.location.hash.replace("#","") || "monitor";
       switchPage(initialPage, true);
 
+      db = await openIDB();
+      idbPrune(IDB_MAX_ROWS);
+
       connectMqtt(true);
       await loadCloudSummary(false);
+
+      // Fallback cache lokal HANYA jika Cloud offline/belum terkonfigurasi agar semua device selalu identik
+      if (!cloudAvailable) {
+        const storedRows = await idbGetAll(IDB_MAX_ROWS);
+        if (storedRows.length > 0) {
+          storedRows.sort((a,b) => a.ts.localeCompare(b.ts));
+          for (const row of storedRows) {
+            const clean = normalizeTelemetry(row);
+            if (!clean || seenTimestamps.has(clean.ts)) continue;
+            seenTimestamps.add(clean.ts);
+            recordedDataset.push(clean);
+            upsertHistoryPoint(clean);
+          }
+          liveRecentRows = recordedDataset.slice(-120);
+          updateCockpitMiniCharts();
+          recomputeTodayExtremes();
+          await recomputeSyncedEnergyForSelectedDate();
+        }
+        syncAccDateDropdown();
+        updateDatasetStatsUI();
+        renderTable();
+        renderChartsForDate(selectedChartDate, false);
+      }
+
       await loadDailyStats(false);
 
       // Watchdog heartbeat tiap 2 detik: jika alat mati/kehabisan baterai > 18 detik tanpa paket, otomatis turun ke 0 / OFFLINE
       setInterval(() => {
+        const wasOnline = isDeviceCurrentlyOnline;
+        const rolledOver = syncWibMidnightRollover();
         syncDeviceLiveDisplay();
+        if (wasOnline !== isDeviceCurrentlyOnline) updateCockpitMiniCharts();
+        if (rolledOver) {
+          syncAccDateDropdown();
+          loadCloudSummary(false);
+          loadDailyStats(false);
+        }
       }, 2000);
 
       setInterval(async () => {
@@ -3374,7 +3578,12 @@
     window.addEventListener("online", () => { if (!isConnected&&!manualDisconnect) connectMqtt(true); flushApiQueue(false); loadCloudSummary(false); loadDailyStats(false); });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState==="hidden") flushApiQueue(true);
-      else { if (!isConnected&&!manualDisconnect) connectMqtt(true); loadCloudSummary(false); }
+      else {
+        const rolledOver = syncWibMidnightRollover();
+        if (!isConnected&&!manualDisconnect) connectMqtt(true);
+        loadCloudSummary(false);
+        if (rolledOver) loadDailyStats(false);
+      }
     });
   </script>
 </body>
