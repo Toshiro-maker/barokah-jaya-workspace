@@ -1332,6 +1332,7 @@
     let selectedChartDate = getLocalDateStr();
     let lastKnownWibDate = getLocalDateStr();
     let lastGrafikLiveRenderMs = 0;
+    let lastCloudSummaryAtMs = 0;
     let dailyHistory = {};
 
     let energyAcc = { pv: 0, mppt: 0, battCharge: 0, battDischarge: 0, load: 0 };
@@ -1754,6 +1755,7 @@
           return;
         }
         setCloudUI(true);
+        lastCloudSummaryAtMs = Date.now();
         lastCloudErrorAlerted = "";
         cloudDatesMap.clear();
         if (Array.isArray(json.dates)) {
@@ -1933,9 +1935,12 @@
     async function onDatasetDateFilterChange() {
       const filterDate = document.getElementById("datasetDateFilter").value || "ALL";
       renderTable();
-      if (cloudAvailable && filterDate !== "ALL") {
+      if (!cloudAvailable) return;
+      if (filterDate !== "ALL") {
         await fetchCloudTableForDate(filterDate);
         renderTable();
+      } else if (Date.now() - lastCloudSummaryAtMs >= 4000) {
+        await loadCloudSummary(false);
       }
     }
 
