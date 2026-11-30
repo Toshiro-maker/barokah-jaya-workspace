@@ -133,7 +133,7 @@ async function fetchChartDay(cfg, dateStr) {
   if (!rpcOk && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
     const filter = buildDateRangeFilter(dateStr);
     const byMin = new Map();
-    for (let page = 0; page < 90; page++) {
+    for (let page = 0; page < 120; page++) {
       const from = page * 1000;
       const to = from + 999;
       const res = await fetch(
@@ -316,13 +316,19 @@ module.exports = async function handler(req, res) {
           }
         }
 
-        const summaries = await Promise.all(
-          targetDates.map(async (item) => {
-            const pts = await fetchChartDay(cfg, item.date);
-            const cnt = item.count || (pts.length > 0 ? await fetchExactCount(cfg, item.date) : 0);
-            return summarizeDayPoints(item.date, pts, cnt);
-          })
-        );
+        const summaries = [];
+        const CHUNK_SIZE = 5;
+        for (let i = 0; i < targetDates.length; i += CHUNK_SIZE) {
+          const chunk = targetDates.slice(i, i + CHUNK_SIZE);
+          const chunkRes = await Promise.all(
+            chunk.map(async (item) => {
+              const pts = await fetchChartDay(cfg, item.date);
+              const cnt = item.count || (pts.length > 0 ? await fetchExactCount(cfg, item.date) : 0);
+              return summarizeDayPoints(item.date, pts, cnt);
+            })
+          );
+          summaries.push(...chunkRes);
+        }
 
         const days = summaries
           .filter((d) => d.count > 0 || d.pointsCount > 0)
@@ -365,7 +371,7 @@ module.exports = async function handler(req, res) {
             body: "{}",
           }),
           fetch(
-            `${cfg.url}/rest/v1/plts_telemetry?select=ts,sd,lux,temp_c,pv_v,pv_i,pv_p,mppt_v,mppt_i,mppt_p,batt_v,batt_i,batt_p,load_v,load_i,load_p&order=ts.desc&limit=30`,
+            `${cfg.url}/rest/v1/plts_telemetry?select=ts,sd,lux,temp_c,pv_v,pv_i,pv_p,mppt_v,mppt_i,mppt_p,batt_v,batt_i,batt_p,load_v,load_i,load_p&order=ts.desc&limit=120`,
             { headers: sbHeaders(cfg.key) }
           ),
           fetchChartDay(cfg, targetDate),
