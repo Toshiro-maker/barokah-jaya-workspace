@@ -245,7 +245,7 @@ module.exports = async function handler(req, res) {
       if (format === "csv") {
         const csvLines = [CSV_HEADER];
         const pageSize = 1000;
-        const maxPages = 90;
+        const maxPages = 500;
         const dateFilter = buildDateRangeFilter(filterDate);
 
         for (let page = 0; page < maxPages; page++) {
@@ -289,7 +289,9 @@ module.exports = async function handler(req, res) {
 
       // 2b. Ringkasan Energi Harian multi-hari (untuk Bar Chart & Tabel Histori Produksi/Konsumsi Harian)
       if (mode === "daily") {
-        const reqDays = Math.min(30, Math.max(1, Number(req.query?.days || 7)));
+        const rawDays = String(req.query?.days || "7").toLowerCase();
+        const wantAll = rawDays === "all";
+        const reqDays = wantAll ? 120 : Math.min(120, Math.max(1, Number(rawDays) || 7));
         const datesRes = await fetch(`${cfg.url}/rest/v1/rpc/get_plts_dates`, {
           method: "POST",
           headers: sbHeaders(cfg.key),
@@ -307,8 +309,8 @@ module.exports = async function handler(req, res) {
               .map((d) => ({ date: String(d.date_key), count: Number(d.row_count || 0) }));
           }
         } else {
-          // Fallback tanpa RPC dibatasi maks 7 hari agar tetap cepat di Serverless
-          const fallbackDays = Math.min(7, reqDays);
+          // Fallback tanpa RPC dibatasi agar tetap cepat di Serverless
+          const fallbackDays = wantAll ? 14 : Math.min(14, reqDays);
           const nowWib = Date.now() + 7 * 3600000;
           for (let d = 0; d < fallbackDays; d++) {
             const dt = new Date(nowWib - d * 86400000).toISOString().slice(0, 10);
@@ -341,21 +343,39 @@ module.exports = async function handler(req, res) {
         });
       }
 
-      // 3. Preview 20 baris terbaru untuk filter tanggal di tabel Dataset (lintas perangkat identik)
+      // 3. Tabel Dataset terpaginasi untuk semua tanggal & semua histori (lintas perangkat identik)
       if (mode === "table") {
-        const limit = Math.min(50, Math.max(1, Number(req.query?.limit || 20)));
+        const limit = Math.min(100, Math.max(1, Number(req.query?.limit || 50)));
+        const page = Math.max(1, Number(req.query?.page || 1));
+        const from = (page - 1) * limit;
+        const to = from + limit - 1;
         const dateFilter = buildDateRangeFilter(filterDate);
-        const url = `${cfg.url}/rest/v1/plts_telemetry?select=ts,sd,lux,temp_c,pv_v,pv_i,pv_p,mppt_v,mppt_i,mppt_p,batt_v,batt_i,batt_p,load_v,load_i,load_p${dateFilter}&order=ts.desc&limit=${limit}`;
-        const r = await fetch(url, { headers: sbHeaders(cfg.key) });
+        const url = `${cfg.url}/rest/v1/plts_telemetry?select=ts,sd,lux,temp_c,pv_v,pv_i,pv_p,mppt_v,mppt_i,mppt_p,batt_v,batt_i,batt_p,load_v,load_i,load_p${dateFilter}&order=ts.desc`;
+        const r = await fetch(url, {
+          headers: sbHeaders(cfg.key, {
+            Range: `${from}-${to}`,
+            Prefer: "count=exact",
+          }),
+        });
         if (!r.ok) {
           const errTxt = await r.text();
           return res.status(502).json({ ok: false, cloud: false, error: errTxt });
         }
+        const contentRange = r.headers.get("content-range") || "";
+        const slashIdx = contentRange.indexOf("/");
+        const totalRows = slashIdx >= 0 ? (Number(contentRange.slice(slashIdx + 1)) || 0) : 0;
         const rows = await r.json();
+        const totalPages = totalRows > 0
+          ? Math.max(1, Math.ceil(totalRows / limit))
+          : (Array.isArray(rows) && rows.length > 0 ? page : 1);
         return res.status(200).json({
           ok: true,
           cloud: true,
           date: filterDate || "ALL",
+          page,
+          limit,
+          totalRows,
+          totalPages,
           data: Array.isArray(rows) ? rows.map(dbRowToClient) : [],
         });
       }
