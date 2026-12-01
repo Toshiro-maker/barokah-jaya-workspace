@@ -1306,6 +1306,10 @@
     let cloudAvailable = false;
     let hasLiveMqttPacket = false;
     let lastCloudErrorAlerted = "";
+    let mqttDownSinceMs = 0;
+    let mqttRecoveryCount = 0;
+    let cloudConsecutiveErrs = 0;
+    let lastSysErrLogAtMs = 0;
 
     let lastMqttPacketAtMs = 0;
     let mqttLwtStatus = null; // "online" | "offline" | null
@@ -1749,12 +1753,24 @@
         const res  = await fetch(`/api/telemetry?mode=summary&date=${encodeURIComponent(today)}`,{ cache:"no-store" });
         const json = await res.json();
         if (!res.ok || !json.ok) {
+          cloudConsecutiveErrs++;
+          if (cloudConsecutiveErrs === 3) {
+            cloudChartDateCache.clear();
+            cloudTableCache.clear();
+          }
           const errReason = json && json.error ? String(json.error).slice(0, 64) : "Env Supabase Belum Diisi";
           setCloudUI(false, errReason);
           if (showNotify) showToast(`Cloud Error: ${errReason}`);
           return;
         }
+        const recoveredCloud = cloudConsecutiveErrs >= 2;
+        cloudConsecutiveErrs = 0;
         setCloudUI(true);
+        if (recoveredCloud) {
+          alarmHistory.unshift({ time: getWibTimeStr(), code: "SYS-REC", msg: "Koneksi Cloud Supabase pulih & sinkron ulang otomatis" });
+          if (alarmHistory.length > 50) alarmHistory.pop();
+          renderAlarmHistoryTable();
+        }
         lastCloudSummaryAtMs = Date.now();
         lastCloudErrorAlerted = "";
         cloudDatesMap.clear();
@@ -2735,17 +2751,23 @@
       if (lastRenderedTelemetry) renderInspectorBar(lastRenderedTelemetry);
     }
 
-    /** Menghitung tegangan DC Bus referensi (memprioritaskan MPPT/tegangan bus tertinggi saat paralel agar tidak terseret drop ground node lain) dan selisih antar node. */
+    /** Menghitung tegangan DC Bus referensi (memprioritaskan MPPT/tegangan bus tertinggi) serta kompensasi drop shunt 0.1 ohm INA4 Load untuk deteksi anomali. */
     function computeBusVoltageInfo(d) {
       const mpptV = d.mppt.v > 1 ? d.mppt.v : 0;
       const battV = d.batt.v > 1 ? d.batt.v : 0;
       const loadV = d.load.v > 1 ? d.load.v : 0;
+      // INA219 Register 0x02 membaca V(IN-) sesudah resistor shunt 0.1 ohm; di Load (hilir bus) wajar turun ~I_load * 0.1V
+      const loadShuntDropV = (d.load.i > 0 && loadV > 1) ? (d.load.i * 0.1) : 0;
+      const loadBusEqV = loadV > 0 ? (loadV + loadShuntDropV) : 0;
+
       const vals = [mpptV, battV, loadV].filter((v) => v > 0);
-      if (vals.length === 0) return { busV: 0, spreadV: 0, refLabel: "-" };
+      const busVals = [mpptV, battV, loadBusEqV].filter((v) => v > 0);
+      if (vals.length === 0) return { busV: 0, spreadV: 0, busSpreadV: 0, refLabel: "-" };
 
       const maxV = Math.max(...vals);
       const minV = Math.min(...vals);
       const spreadV = maxV - minV;
+      const busSpreadV = Math.max(...busVals) - Math.min(...busVals);
 
       // Saat node bus berada dalam deviasi <= 0.3V dari puncak, prioritaskan INA2 MPPT sebagai referensi terdekat pengukuran real
       let busV = maxV;
@@ -2757,7 +2779,7 @@
         busV = battV;
         refLabel = "INA3 BATT";
       }
-      return { busV, spreadV, refLabel };
+      return { busV, spreadV, busSpreadV, refLabel };
     }
 
     function renderInspectorBar(d, isOffline = false) {
@@ -2785,8 +2807,8 @@
         const effStr = faultNoPv ? "INPUT AUX/NO PV" : pvP > 0.3 ? `${Math.min(100, (mpptP / pvP) * 100).toFixed(1)}%` : "STANDBY";
         box.innerHTML = `<span class="text-teal-400 font-bold">MPPT</span><span>${d.mppt.v.toFixed(2)}V • ${d.mppt.i.toFixed(3)}A</span><span>Eff: <b class="text-teal-300">${effStr}</b></span>`;
       } else if (selectedHmiNode === "bus") {
-        const dvHtml = busInfo.spreadV > 0.15
-          ? `<span>ΔVbus: <b class="text-amber-400" title="Selisih MPPT/Batt/Load — cek GND/kalibrasi cV">${busInfo.spreadV.toFixed(2)}V</b></span>`
+        const dvHtml = busInfo.busSpreadV > 0.35
+          ? `<span>ΔVbus: <b class="text-amber-400" title="Selisih MPPT/Batt/Load di luar toleransi — cek kabel GND atau jalankan syncbus">${busInfo.busSpreadV.toFixed(2)}V</b></span>`
           : "";
         box.innerHTML = `<span class="text-teal-300 font-bold">BUS-DC</span><span>Vbus (${busInfo.refLabel}): <b class="text-white">${busInfo.busV.toFixed(2)}V</b></span><span>Pin: <b class="text-teal-300">${pIn.toFixed(2)}W</b></span><span>Pout: <b class="text-purple-300">${pOut.toFixed(2)}W</b></span><span>ΔP: <b class="text-white">${pDelta >= 0 ? "+" : ""}${pDelta.toFixed(2)}W</b></span><span>KCL: <b class="${Math.abs(iDiff) <= 0.15 ? "text-emerald-400" : "text-amber-400"}">${iDiff >= 0 ? "+" : ""}${iDiff.toFixed(3)}A</b></span>${dvHtml}`;
       } else if (selectedHmiNode === "batt") {
@@ -3013,7 +3035,7 @@
       setParticleGroup("particles-mppt", mpptActive);
       if (mpptActive) updateParticleSpeed("anim-mppt", mpptP, 0.9);
 
-      const busInfo = isOffline ? { busV: 0, spreadV: 0, refLabel: "OFFLINE" } : computeBusVoltageInfo(d);
+      const busInfo = isOffline ? { busV: 0, spreadV: 0, busSpreadV: 0, refLabel: "OFFLINE" } : computeBusVoltageInfo(d);
       document.getElementById("svgBusV").textContent = `${busInfo.busV.toFixed(2)}V`;
 
       document.getElementById("svgBattP").textContent   = `${absBattP.toFixed(2)} W`;
@@ -3069,7 +3091,7 @@
         if (faultPvNoMppt) alarms.push({ code: "ALM-02", msg: `PV ${pvP.toFixed(2)}W namun MPPT Output ${mpptP.toFixed(2)}W` });
         if (anyFlow && Math.abs(iDiff) > 0.25) alarms.push({ code: "ALM-03", msg: `Selisih KCL DC Bus ${iDiff >= 0 ? "+" : ""}${iDiff.toFixed(3)} A` });
         if (battV > 1.0 && battV < 11.6) alarms.push({ code: "ALM-04", msg: `Tegangan LiFePO4 rendah (${battV.toFixed(2)} V)` });
-        if (busInfo.spreadV > 0.15) alarms.push({ code: "ALM-05", msg: `Selisih tegangan DC Bus ${busInfo.spreadV.toFixed(2)}V (MPPT ${mpptV.toFixed(2)}V, Batt ${battV.toFixed(2)}V, Load ${loadV.toFixed(2)}V) — cek GND/kalibrasi INA219 di ESP32` });
+        if (busInfo.busSpreadV > 0.35) alarms.push({ code: "ALM-05", msg: `Selisih DC Bus ${busInfo.busSpreadV.toFixed(2)}V (MPPT ${mpptV.toFixed(2)}V, Batt ${battV.toFixed(2)}V, Load ${loadV.toFixed(2)}V) — cek kabel GND INA219 atau jalankan 'syncbus'` });
       }
 
       const currentCodes = new Set(alarms.map(a => a.code));
@@ -3228,11 +3250,17 @@
       const statusTopic = `${topic}/status`;
       client = mqtt.connect(brokerUrl, { username, password, keepalive:30, reconnectPeriod:2500, connectTimeout:10000, clean:true });
       client.on("connect", () => {
+        mqttDownSinceMs = 0;
         setStatusUI("Connected");
         client.subscribe([topic, statusTopic]);
         if (!isAuto) showToast("Terhubung ke HiveMQ Cloud");
       });
-      client.on("reconnect", () => { if (!manualDisconnect) setStatusUI("Connecting"); });
+      client.on("reconnect", () => {
+        if (!manualDisconnect) {
+          if (mqttDownSinceMs === 0) mqttDownSinceMs = Date.now();
+          setStatusUI("Connecting");
+        }
+      });
       client.on("message", (recvTopic, payload) => {
         if (recvTopic === statusTopic) {
           const st = payload.toString().trim().toLowerCase();
@@ -3249,11 +3277,20 @@
       client.on("close", () => {
         setStatusUI(manualDisconnect?"Disconnected":"Connecting");
         if (manualDisconnect) {
+          mqttDownSinceMs = 0;
           lastMqttPacketAtMs = 0;
           syncDeviceLiveDisplay();
+        } else if (mqttDownSinceMs === 0) {
+          mqttDownSinceMs = Date.now();
         }
       });
-      client.on("error", () => { if (manualDisconnect) setStatusUI("Disconnected"); });
+      client.on("error", () => {
+        if (manualDisconnect) setStatusUI("Disconnected");
+        else {
+          setStatusUI("Connecting");
+          if (mqttDownSinceMs === 0) mqttDownSinceMs = Date.now();
+        }
+      });
     }
 
     function toggleMqtt() {
@@ -3555,12 +3592,29 @@
 
       await loadDailyStats(false);
 
-      // Watchdog heartbeat tiap 2 detik: jika alat mati/kehabisan baterai > 18 detik tanpa paket, otomatis turun ke 0 / OFFLINE
+      // Watchdog heartbeat tiap 2 detik: reset UI saat alat mati >18s & auto-reset MQTT jika macet >25s
       setInterval(() => {
         const wasOnline = isDeviceCurrentlyOnline;
         const rolledOver = syncWibMidnightRollover();
         syncDeviceLiveDisplay();
         if (wasOnline !== isDeviceCurrentlyOnline) updateCockpitMiniCharts();
+
+        if (!manualDisconnect && navigator.onLine !== false && !isConnected) {
+          if (mqttDownSinceMs === 0) mqttDownSinceMs = Date.now();
+          else if (Date.now() - mqttDownSinceMs >= 25000) {
+            mqttDownSinceMs = Date.now();
+            mqttRecoveryCount++;
+            connectMqtt(true);
+            if (mqttRecoveryCount <= 5) {
+              alarmHistory.unshift({ time: getWibTimeStr(), code: "SYS-REC", msg: `Auto-reset koneksi MQTT web setelah terputus >= 25s (#${mqttRecoveryCount})` });
+              if (alarmHistory.length > 50) alarmHistory.pop();
+              renderAlarmHistoryTable();
+            }
+          }
+        } else if (isConnected) {
+          mqttDownSinceMs = 0;
+        }
+
         if (rolledOver) {
           syncAccDateDropdown();
           loadCloudSummary(false);
@@ -3569,14 +3623,33 @@
       }, 2000);
 
       setInterval(async () => {
-        await flushApiQueue(false);
-        await loadCloudSummary(false);
+        try {
+          await flushApiQueue(false);
+          await loadCloudSummary(false);
+        } catch (err) {
+          cloudConsecutiveErrs++;
+        }
       }, 20000);
 
       setInterval(async () => {
-        await loadDailyStats(false);
+        try { await loadDailyStats(false); } catch {}
       }, 120000);
     });
+
+    function handleWebRuntimeRecovery(errLabel) {
+      const nowMs = Date.now();
+      if (nowMs - lastSysErrLogAtMs < 15000) return;
+      lastSysErrLogAtMs = nowMs;
+      alarmHistory.unshift({ time: getWibTimeStr(), code: "SYS-ERR", msg: `Auto-recovery error web: ${String(errLabel || "Unknown").slice(0, 72)}` });
+      if (alarmHistory.length > 50) alarmHistory.pop();
+      renderAlarmHistoryTable();
+      cloudChartDateCache.clear();
+      cloudTableCache.clear();
+      if (!isConnected && !manualDisconnect) connectMqtt(true);
+      loadCloudSummary(false);
+    }
+    window.addEventListener("error", (e) => { if (e?.message) handleWebRuntimeRecovery(e.message); });
+    window.addEventListener("unhandledrejection", (e) => { if (e?.reason) handleWebRuntimeRecovery(e.reason?.message || e.reason); });
 
     window.addEventListener("pagehide", () => flushApiQueue(true));
     window.addEventListener("pageshow", () => { document.getElementById("appShell").classList.remove("shell-leaving"); });
