@@ -1255,7 +1255,7 @@
     const PLN_RP_PER_KWH = 1444.70;
     const CO2_KG_PER_KWH = 0.85;
     const DEVICE_MQTT_TIMEOUT_MS = 18000;
-    const DEVICE_CLOUD_FRESH_MS  = 65000;
+    const DEVICE_CLOUD_FRESH_MS  = 75000;
 
     const IDB_NAME     = "BarokahJayaPLTS_DB";
     const IDB_VER      = 1;
@@ -1273,6 +1273,7 @@
     let mqttDownSinceMs = 0;
     let mqttRecoveryCount = 0;
     let cloudConsecutiveErrs = 0;
+    let cloudSummaryInFlight = false;
     let lastSysErrLogAtMs = 0;
 
     let lastMqttPacketAtMs = 0;
@@ -1449,21 +1450,25 @@
     function evaluateDeviceState() {
       const now = Date.now();
       const mqttFresh = lastMqttPacketAtMs > 0 && (now - lastMqttPacketAtMs) <= DEVICE_MQTT_TIMEOUT_MS;
-      if (mqttLwtStatus === "offline" && !mqttFresh) {
-        return { online: false, via: "LWT", ageSec: null };
-      }
       if (mqttFresh) {
         return { online: true, via: "MQTT", ageSec: Math.round((now - lastMqttPacketAtMs) / 1000) };
       }
+      let cloudAgeMs = null;
       if (lastCloudLatestRow && lastCloudLatestRow.ts) {
         const wibMs = parseWibEpochMs(lastCloudLatestRow.ts);
         if (Number.isFinite(wibMs)) {
-          const ageMs = now - wibMs;
-          if (ageMs >= -120000 && ageMs <= DEVICE_CLOUD_FRESH_MS) {
-            return { online: true, via: "Cloud", ageSec: Math.max(0, Math.round(ageMs / 1000)) };
+          cloudAgeMs = now - wibMs;
+          // Data Cloud baru (<75s) selalu menang atas retained LWT "offline" lama
+          if (cloudAgeMs >= -120000 && cloudAgeMs <= DEVICE_CLOUD_FRESH_MS) {
+            return { online: true, via: "Cloud", ageSec: Math.max(0, Math.round(cloudAgeMs / 1000)) };
           }
-          return { online: false, via: "TIMEOUT", ageSec: Math.max(0, Math.round(ageMs / 1000)) };
         }
+      }
+      if (mqttLwtStatus === "offline") {
+        return { online: false, via: "LWT", ageSec: cloudAgeMs !== null ? Math.max(0, Math.round(cloudAgeMs / 1000)) : null };
+      }
+      if (cloudAgeMs !== null) {
+        return { online: false, via: "TIMEOUT", ageSec: Math.max(0, Math.round(cloudAgeMs / 1000)) };
       }
       return { online: false, via: "INIT", ageSec: null };
     }
@@ -1699,6 +1704,8 @@
     }
 
     async function loadCloudSummary(showNotify = false) {
+      if (cloudSummaryInFlight && !showNotify) return;
+      cloudSummaryInFlight = true;
       const rolledOver = syncWibMidnightRollover();
       const today = getLocalDateStr();
       try {
@@ -1759,7 +1766,12 @@
           const newestCloudTs = cloudLatestRows.length > 0 ? cloudLatestRows[cloudLatestRows.length - 1].ts : "";
           const liveTail = liveRecentRows.filter((r) => newestCloudTs ? r.ts > newestCloudTs : false);
           const mergedMap = new Map();
-          for (const r of cloudLatestRows) mergedMap.set(r.ts, r);
+          for (const r of cloudLatestRows) {
+            mergedMap.set(r.ts, r);
+            if (r.ts.startsWith(today) && (!chartTodayLastTs || r.ts > chartTodayLastTs)) {
+              upsertHistoryPoint(r);
+            }
+          }
           for (const r of liveTail) {
             mergedMap.set(r.ts, r);
             if (r.ts.startsWith(today) && (!chartTodayLastTs || r.ts > chartTodayLastTs)) {
@@ -1800,6 +1812,8 @@
         if (showNotify) showToast(`Sinkron Supabase OK (${cloudBaseTotal.toLocaleString("id-ID")} baris)`);
       } catch {
         setCloudUI(false, "Mode Offline / Lokal");
+      } finally {
+        cloudSummaryInFlight = false;
       }
     }
 
@@ -2517,6 +2531,11 @@
               if (dateStr === getLocalDateStr()) {
                 cloudChartTodayPoints = cleanPts;
                 const lastCloudPtTs = cleanPts.length ? cleanPts[cleanPts.length - 1].ts : "";
+                for (const cr of cloudLatestRows) {
+                  if (cr.ts.startsWith(dateStr) && (!lastCloudPtTs || cr.ts > lastCloudPtTs)) {
+                    upsertHistoryPoint(cr);
+                  }
+                }
                 for (const lr of liveRecentRows) {
                   if (lr.ts.startsWith(dateStr) && (!lastCloudPtTs || lr.ts > lastCloudPtTs)) {
                     upsertHistoryPoint(lr);
