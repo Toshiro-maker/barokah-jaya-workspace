@@ -111,47 +111,102 @@ async function fetchExactCount(cfg, dateStr = "") {
 }
 
 async function fetchChartDay(cfg, dateStr) {
-  const all = [];
+  const byMin = new Map();
   let rpcOk = false;
+  let lastRpcTs = "";
+  let rpcTruncated = false;
 
-  // Jalur cepat: RPC get_plts_chart_day (maks 1440 titik/menit dalam 24 jam)
-  for (const [from, to] of [[0, 999], [1000, 1999]]) {
-    const res = await fetch(`${cfg.url}/rest/v1/rpc/get_plts_chart_day`, {
-      method: "POST",
-      headers: sbHeaders(cfg.key, { Range: `${from}-${to}` }),
-      body: JSON.stringify({ p_date: dateStr }),
-    });
-    if (!res.ok) break;
+  const pushRows = (rows) => {
+    let added = 0;
+    for (const r of rows) {
+      if (typeof r.ts === "string" && r.ts.length >= 16) {
+        const minKey = r.ts.slice(0, 16);
+        if (!byMin.has(minKey)) added++;
+        byMin.set(minKey, r);
+        if (!lastRpcTs || r.ts > lastRpcTs) lastRpcTs = r.ts;
+      }
+    }
+    return added;
+  };
+
+  // 1. Jalur cepat: RPC get_plts_chart_day dengan ?limit=1000&offset=... + Range-Unit (hindari duplikasi 0..999 oleh PostgREST POST)
+  for (const from of [0, 1000]) {
+    const res = await fetch(
+      `${cfg.url}/rest/v1/rpc/get_plts_chart_day?limit=1000&offset=${from}`,
+      {
+        method: "POST",
+        headers: sbHeaders(cfg.key, {
+          "Range-Unit": "items",
+          Range: `${from}-${from + 999}`,
+        }),
+        body: JSON.stringify({ p_date: dateStr }),
+      }
+    );
+    if (!res.ok) {
+      if (from === 1000 && rpcOk && byMin.size >= 1000) rpcTruncated = true;
+      break;
+    }
     rpcOk = true;
     const chunk = await res.json();
     if (!Array.isArray(chunk) || chunk.length === 0) break;
-    all.push(...chunk);
+    const newlyAdded = pushRows(chunk);
+    if (from === 1000 && newlyAdded === 0) {
+      // PostgREST / fungsi SQL tetap mengembalikan 0..999 atau capped di 1000 baris
+      rpcTruncated = true;
+      break;
+    }
     if (chunk.length < 1000) break;
   }
 
-  // Fallback otomatis jika RPC get_plts_chart_day belum terpasang: tarik & resample 1 titik/menit
-  if (!rpcOk && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    const filter = buildDateRangeFilter(dateStr);
-    const byMin = new Map();
-    for (let page = 0; page < 120; page++) {
+  // 2. Fallback otomatis jika RPC belum ada ATAU terpotong di 1000 baris (~16.6 jam)
+  if ((!rpcOk || rpcTruncated) && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    const tailFilter = rpcTruncated && lastRpcTs
+      ? `&ts=gt.${encodeURIComponent(lastRpcTs)}&ts=lte.${encodeURIComponent(`${dateStr} 23:59:59`)}`
+      : buildDateRangeFilter(dateStr);
+
+    let sparseOk = false;
+    for (let page = 0; page < 8; page++) {
       const from = page * 1000;
       const to = from + 999;
       const res = await fetch(
-        `${cfg.url}/rest/v1/plts_telemetry?select=ts,lux,temp_c,pv_p,mppt_p,batt_p,load_p${filter}&order=ts.asc`,
+        `${cfg.url}/rest/v1/plts_telemetry?select=ts,lux,temp_c,pv_p,mppt_p,batt_p,load_p${tailFilter}&or=(ts.like.*:59,ts.like.*:30,ts.like.*:00)&order=ts.asc`,
         { headers: sbHeaders(cfg.key, { Range: `${from}-${to}` }) }
       );
       if (!res.ok) break;
+      sparseOk = true;
       const chunk = await res.json();
       if (!Array.isArray(chunk) || chunk.length === 0) break;
-      for (const r of chunk) {
-        if (typeof r.ts === "string" && r.ts.length >= 16) {
-          byMin.set(r.ts.slice(0, 16), r);
-        }
-      }
+      pushRows(chunk);
       if (chunk.length < 1000) break;
     }
-    all.push(...Array.from(byMin.values()));
+
+    if (sparseOk) {
+      const latestTailRes = await fetch(
+        `${cfg.url}/rest/v1/plts_telemetry?select=ts,lux,temp_c,pv_p,mppt_p,batt_p,load_p${tailFilter}&order=ts.desc&limit=1`,
+        { headers: sbHeaders(cfg.key) }
+      );
+      if (latestTailRes.ok) {
+        const lt = await latestTailRes.json();
+        if (Array.isArray(lt) && lt.length > 0) pushRows(lt);
+      }
+    } else {
+      for (let page = 0; page < 30; page++) {
+        const from = page * 1000;
+        const to = from + 999;
+        const res = await fetch(
+          `${cfg.url}/rest/v1/plts_telemetry?select=ts,lux,temp_c,pv_p,mppt_p,batt_p,load_p${tailFilter}&order=ts.asc`,
+          { headers: sbHeaders(cfg.key, { Range: `${from}-${to}` }) }
+        );
+        if (!res.ok) break;
+        const chunk = await res.json();
+        if (!Array.isArray(chunk) || chunk.length === 0) break;
+        pushRows(chunk);
+        if (chunk.length < 1000) break;
+      }
+    }
   }
+
+  const all = Array.from(byMin.values()).sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
 
   return all.map((r) => ({
     ts: r.ts,
