@@ -73,6 +73,7 @@ let selectedChartDate = getLocalDateStr();
 let lastKnownWibDate = getLocalDateStr();
 let lastGrafikLiveRenderMs = 0;
 let lastCloudSummaryAtMs = 0;
+let lastCloudAttemptAtMs = 0;
 let dailyHistory = {};
 
 let energyAcc = { pv: 0, mppt: 0, battCharge: 0, battDischarge: 0, load: 0 };
@@ -232,6 +233,18 @@ function formatHourDecimal(hDec) {
   const mm = Math.floor((totalSec % 3600) / 60);
   const ss = totalSec % 60;
   return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const hasAbort = typeof AbortController === "function";
+  const ctrl = hasAbort ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const opts = ctrl ? { ...options, signal: ctrl.signal } : options;
+    return await fetch(url, opts);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function normalizeTelemetry(d) {
@@ -618,22 +631,35 @@ async function syncAllData(showNotify = false) {
 async function loadCloudSummary(showNotify = false) {
   if (cloudSummaryInFlight && !showNotify) return;
   cloudSummaryInFlight = true;
+  lastCloudAttemptAtMs = Date.now();
   const rolledOver = syncWibMidnightRollover();
   const today = getLocalDateStr();
 
   try {
-    const res = await fetch(`/api/telemetry?mode=summary&date=${encodeURIComponent(today)}`, { cache: "no-store" });
-    const json = await res.json();
-    if (!res.ok || !json.ok) {
+    const res = await fetchWithTimeout(`/api/telemetry?mode=summary&date=${encodeURIComponent(today)}`, { cache: "no-store" }, 10000);
+    let json = null;
+    try {
+      json = await res.json();
+    } catch {}
+    if (!res.ok || !json || !json.ok) {
       cloudConsecutiveErrs++;
       if (cloudConsecutiveErrs === 3) {
         cloudChartDateCache.clear();
         cloudEnergyBaseCache.clear();
         cloudTableCache.clear();
       }
-      const errReason = json && json.error ? String(json.error).slice(0, 64) : "Cloud Tidak Terhubung";
+      const errReason = json && json.error
+        ? String(json.error).slice(0, 64)
+        : res.status === 504
+          ? "Cloud Timeout (HTTP 504) — Cek Supabase"
+          : `Cloud Error (HTTP ${res.status || "?"})`;
       setCloudUI(false, errReason);
-      if (showNotify) showToast(`Cloud belum aktif: ${errReason}`);
+      if (showNotify) {
+        showToast(`Cloud belum aktif: ${errReason}`);
+      } else if (errReason !== lastCloudErrorAlerted) {
+        lastCloudErrorAlerted = errReason;
+        showToast(`${errReason} • Menampilkan data lokal`);
+      }
       return;
     }
 
@@ -654,8 +680,8 @@ async function loadCloudSummary(showNotify = false) {
     cloudBaseToday = Number(json.todayCount || 0);
 
     cloudChartTodayPoints = [];
-    dailyHistory[today] = new Map();
-    if (Array.isArray(json.chartToday)) {
+    if (Array.isArray(json.chartToday) && json.chartToday.length > 0) {
+      dailyHistory[today] = new Map();
       for (const pt of json.chartToday) {
         const c = normalizeTelemetry(pt);
         if (c) {
@@ -665,6 +691,8 @@ async function loadCloudSummary(showNotify = false) {
       }
       cloudChartDateCache.set(today, cloudChartTodayPoints);
       cloudEnergyBaseCache.delete(today);
+    } else if (!dailyHistory[today]) {
+      dailyHistory[today] = new Map();
     }
 
     const chartTodayLastTs = cloudChartTodayPoints.length > 0 ? cloudChartTodayPoints[cloudChartTodayPoints.length - 1].ts : "";
@@ -683,6 +711,9 @@ async function loadCloudSummary(showNotify = false) {
       const mergedMap = new Map();
       for (const r of cloudLatestRows) {
         mergedMap.set(r.ts, r);
+        if (r.ts.startsWith(today) && (!chartTodayLastTs || r.ts > chartTodayLastTs)) upsertHistoryPoint(r);
+      }
+      for (const r of recordedDataset) {
         if (r.ts.startsWith(today) && (!chartTodayLastTs || r.ts > chartTodayLastTs)) upsertHistoryPoint(r);
       }
       for (const r of liveTail) {
@@ -721,8 +752,15 @@ async function loadCloudSummary(showNotify = false) {
     }
     if (rolledOver) await loadDailyStats(false);
     if (showNotify) showToast(`Sinkronisasi selesai (${cloudBaseTotal.toLocaleString("id-ID")} baris)`);
-  } catch {
-    setCloudUI(false, "Mode Offline / Lokal");
+  } catch (err) {
+    cloudConsecutiveErrs++;
+    const isTimeout = err && err.name === "AbortError";
+    const errLabel = isTimeout ? "Cloud Timeout (>10s) — Mode Lokal" : "Mode Offline / Lokal";
+    setCloudUI(false, errLabel);
+    if (showNotify || (isTimeout && errLabel !== lastCloudErrorAlerted)) {
+      lastCloudErrorAlerted = errLabel;
+      showToast(errLabel);
+    }
   } finally {
     cloudSummaryInFlight = false;
   }
@@ -822,7 +860,7 @@ async function recomputeSyncedEnergyForSelectedDate() {
         points = cloudChartDateCache.get(targetDate);
       } else {
         try {
-          const res = await fetch(`/api/telemetry?mode=chart&date=${encodeURIComponent(targetDate)}`, { cache: "no-store" });
+          const res = await fetchWithTimeout(`/api/telemetry?mode=chart&date=${encodeURIComponent(targetDate)}`, { cache: "no-store" }, 10000);
           if (res.ok) {
             const json = await res.json();
             if (Array.isArray(json.data)) {
@@ -905,7 +943,7 @@ async function loadDailyStats(showNotify = false) {
   const isAll = rawDays === "all";
   if (cloudAvailable) {
     try {
-      const res = await fetch(`/api/telemetry?mode=daily&days=${encodeURIComponent(rawDays)}`, { cache: "no-store" });
+      const res = await fetchWithTimeout(`/api/telemetry?mode=daily&days=${encodeURIComponent(rawDays)}`, { cache: "no-store" }, 10000);
       if (res.ok) {
         const json = await res.json();
         if (json.ok && Array.isArray(json.days)) {
@@ -1919,7 +1957,7 @@ async function selectChartDate(dateStr) {
 
   if (cloudAvailable) {
     try {
-      const res = await fetch(`/api/telemetry?mode=chart&date=${encodeURIComponent(dateStr)}`, { cache: "no-store" });
+      const res = await fetchWithTimeout(`/api/telemetry?mode=chart&date=${encodeURIComponent(dateStr)}`, { cache: "no-store" }, 10000);
       if (res.ok) {
         const json = await res.json();
         if (Array.isArray(json.data)) {
@@ -1971,9 +2009,10 @@ async function fetchCloudTablePage(filterDate = "ALL", page = 1) {
   if (!cloudAvailable) return;
   const safePage = Math.max(1, Number(page) || 1);
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `/api/telemetry?mode=table&date=${encodeURIComponent(filterDate)}&page=${safePage}&limit=${datasetPageSize}&order=${datasetSortOrder}`,
-      { cache: "no-store" }
+      { cache: "no-store" },
+      10000
     );
     if (!res.ok) return;
     const json = await res.json();
@@ -2455,11 +2494,11 @@ async function flushApiQueue(useBeacon = false) {
   const batch = pendingApiQueue.splice(0, 120);
   const bodyStr = JSON.stringify({ batch });
   try {
-    const res = await fetch("/api/telemetry", {
+    const res = await fetchWithTimeout("/api/telemetry", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: bodyStr,
-    });
+    }, 10000);
     if (!res.ok) {
       pendingApiQueue.unshift(...batch);
       let errMsg = `HTTP ${res.status}`;
@@ -2676,6 +2715,44 @@ function copyApiEndpoint() {
 /* ══════════════════════════════════════════════════════════════════════
    STARTUP & LIFECYCLE
 ═══════════════════════════════════════════════════════════════════════ */
+async function hydrateLocalDatasetFromIdb() {
+  const storedRows = await idbGetAll(IDB_MAX_ROWS);
+  if (storedRows.length > 0) {
+    storedRows.sort((a, b) => a.ts.localeCompare(b.ts));
+    for (const row of storedRows) {
+      const clean = normalizeTelemetry(row);
+      if (!clean) continue;
+      if (!seenTimestamps.has(clean.ts)) {
+        seenTimestamps.add(clean.ts);
+        recordedDataset.push(clean);
+      }
+      upsertHistoryPoint(clean);
+    }
+    recordedDataset.sort((a, b) => a.ts.localeCompare(b.ts));
+    if (recordedDataset.length > IDB_MAX_ROWS) {
+      recordedDataset.splice(0, recordedDataset.length - IDB_MAX_ROWS);
+      seenTimestamps = new Set(recordedDataset.map((r) => r.ts));
+    }
+    const mergedLive = new Map();
+    for (const r of recordedDataset.slice(-120)) mergedLive.set(r.ts, r);
+    for (const r of liveRecentRows) mergedLive.set(r.ts, r);
+    liveRecentRows = Array.from(mergedLive.values()).sort((a, b) => a.ts.localeCompare(b.ts)).slice(-240);
+    const newestLocal = liveRecentRows[liveRecentRows.length - 1];
+    if (newestLocal && (!lastDeviceSeenTs || newestLocal.ts > lastDeviceSeenTs)) {
+      lastDeviceSeenTs = newestLocal.ts;
+    }
+  }
+  syncDeviceLiveDisplay();
+  updateLivePowerChart();
+  recomputeTodayExtremes();
+  await recomputeSyncedEnergyForSelectedDate();
+  syncAccDateDropdown();
+  updateDatasetStatsUI();
+  renderTable();
+  renderChartsForDate(selectedChartDate, false);
+  return storedRows;
+}
+
 window.addEventListener("DOMContentLoaded", async () => {
   applyTheme(isDarkTheme() ? "dark" : "light");
 
@@ -2715,45 +2792,20 @@ window.addEventListener("DOMContentLoaded", async () => {
   idbPrune(IDB_MAX_ROWS);
 
   connectMqtt(true);
+  // Tampilkan cache lokal IndexedDB instan saat muat/refresh agar data tidak hilang jika Cloud lambat atau timeout
+  await hydrateLocalDatasetFromIdb();
   await loadCloudSummary(false);
 
-  if (!cloudAvailable) {
-    const storedRows = await idbGetAll(IDB_MAX_ROWS);
-    if (storedRows.length > 0) {
-      storedRows.sort((a, b) => a.ts.localeCompare(b.ts));
-      for (const row of storedRows) {
-        const clean = normalizeTelemetry(row);
-        if (!clean || seenTimestamps.has(clean.ts)) continue;
-        seenTimestamps.add(clean.ts);
-        recordedDataset.push(clean);
-        upsertHistoryPoint(clean);
-      }
-      liveRecentRows = recordedDataset.slice(-120);
-      updateLivePowerChart();
-      recomputeTodayExtremes();
-      await recomputeSyncedEnergyForSelectedDate();
-    }
-    syncAccDateDropdown();
-    updateDatasetStatsUI();
-    renderTable();
-    renderChartsForDate(selectedChartDate, false);
-  } else {
+  if (cloudAvailable && recordedDataset.length > 0) {
     // Sinkronkan sisa baris lokal di IndexedDB yang belum sempat terkirim ke Cloud sebelum refresh/tutup tab
-    const storedRows = await idbGetAll(600);
-    if (storedRows.length > 0) {
-      const newestCloudTs = cloudLatestRows.length > 0 ? cloudLatestRows[cloudLatestRows.length - 1].ts : "";
-      const today = getLocalDateStr();
-      const unsynced = newestCloudTs
-        ? storedRows.map(normalizeTelemetry).filter((r) => r && r.ts > newestCloudTs && r.ts.startsWith(today))
-        : [];
-      if (unsynced.length > 0) {
-        for (const r of unsynced) {
-          if (!seenTimestamps.has(r.ts)) {
-            seenTimestamps.add(r.ts);
-            recordedDataset.push(r);
-          }
-          if (document.getElementById("chkSyncApi")?.checked) pendingApiQueue.push(r);
-        }
+    const newestCloudTs = cloudLatestRows.length > 0 ? cloudLatestRows[cloudLatestRows.length - 1].ts : "";
+    const today = getLocalDateStr();
+    const unsynced = newestCloudTs
+      ? recordedDataset.filter((r) => r && r.ts > newestCloudTs && r.ts.startsWith(today))
+      : [];
+    if (unsynced.length > 0) {
+      if (document.getElementById("chkSyncApi")?.checked) {
+        pendingApiQueue.push(...unsynced);
         await flushApiQueue(false);
         await loadCloudSummary(false);
       }
@@ -2790,6 +2842,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   }, 2000);
 
   setInterval(async () => {
+    if (cloudConsecutiveErrs >= 2 && Date.now() - lastCloudAttemptAtMs < 60000) return;
     try {
       await flushApiQueue(false);
       await loadCloudSummary(false);
@@ -2799,6 +2852,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   }, 20000);
 
   setInterval(async () => {
+    if (cloudConsecutiveErrs >= 2) return;
     try {
       await loadDailyStats(false);
     } catch {}
