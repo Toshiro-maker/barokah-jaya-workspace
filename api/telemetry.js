@@ -32,6 +32,29 @@ function sbHeaders(key, extra = {}) {
   };
 }
 
+async function sbFetch(url, options = {}, timeoutMs = 8500) {
+  const hasAbort = typeof AbortController === "function";
+  const ctrl = hasAbort ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const opts = ctrl ? { ...options, signal: ctrl.signal } : options;
+    return await fetch(url, opts);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      const timeoutErr = new Error(`Supabase timeout (>${(timeoutMs / 1000).toFixed(1)}s) — cek quota/CPU Supabase`);
+      timeoutErr.statusCode = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function setGetCacheHeaders(res, sMaxAge = 15, swr = 30) {
+  res.setHeader("Cache-Control", `public, max-age=0, s-maxage=${sMaxAge}, stale-while-revalidate=${swr}`);
+}
+
 function buildDateRangeFilter(dateStr) {
   if (!dateStr || dateStr === "ALL" || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return "";
   const start = encodeURIComponent(`${dateStr} 00:00:00`);
@@ -98,10 +121,10 @@ function dbRowToCsv(r) {
 
 async function fetchExactCount(cfg, dateStr = "") {
   const filter = buildDateRangeFilter(dateStr);
-  const res = await fetch(`${cfg.url}/rest/v1/plts_telemetry?select=ts${filter}`, {
+  const res = await sbFetch(`${cfg.url}/rest/v1/plts_telemetry?select=ts${filter}`, {
     method: "HEAD",
     headers: sbHeaders(cfg.key, { Prefer: "count=exact" }),
-  });
+  }, 6000);
   if (!res.ok) return 0;
   const range = res.headers.get("content-range") || "";
   const slashIdx = range.indexOf("/");
@@ -131,7 +154,7 @@ async function fetchChartDay(cfg, dateStr) {
 
   // 1. Jalur cepat: RPC get_plts_chart_day dengan ?limit=1000&offset=... + Range-Unit (hindari duplikasi 0..999 oleh PostgREST POST)
   for (const from of [0, 1000]) {
-    const res = await fetch(
+    const res = await sbFetch(
       `${cfg.url}/rest/v1/rpc/get_plts_chart_day?limit=1000&offset=${from}`,
       {
         method: "POST",
@@ -140,7 +163,8 @@ async function fetchChartDay(cfg, dateStr) {
           Range: `${from}-${from + 999}`,
         }),
         body: JSON.stringify({ p_date: dateStr }),
-      }
+      },
+      7500
     );
     if (!res.ok) {
       if (from === 1000 && rpcOk && byMin.size >= 1000) rpcTruncated = true;
@@ -165,12 +189,13 @@ async function fetchChartDay(cfg, dateStr) {
       : buildDateRangeFilter(dateStr);
 
     let sparseOk = false;
-    for (let page = 0; page < 8; page++) {
+    for (let page = 0; page < 5; page++) {
       const from = page * 1000;
       const to = from + 999;
-      const res = await fetch(
+      const res = await sbFetch(
         `${cfg.url}/rest/v1/plts_telemetry?select=ts,lux,temp_c,pv_p,mppt_p,batt_p,load_p${tailFilter}&or=(ts.like.*:59,ts.like.*:30,ts.like.*:00)&order=ts.asc`,
-        { headers: sbHeaders(cfg.key, { Range: `${from}-${to}` }) }
+        { headers: sbHeaders(cfg.key, { Range: `${from}-${to}` }) },
+        6500
       );
       if (!res.ok) break;
       sparseOk = true;
@@ -181,21 +206,23 @@ async function fetchChartDay(cfg, dateStr) {
     }
 
     if (sparseOk) {
-      const latestTailRes = await fetch(
+      const latestTailRes = await sbFetch(
         `${cfg.url}/rest/v1/plts_telemetry?select=ts,lux,temp_c,pv_p,mppt_p,batt_p,load_p${tailFilter}&order=ts.desc&limit=1`,
-        { headers: sbHeaders(cfg.key) }
+        { headers: sbHeaders(cfg.key) },
+        5000
       );
       if (latestTailRes.ok) {
         const lt = await latestTailRes.json();
         if (Array.isArray(lt) && lt.length > 0) pushRows(lt);
       }
     } else {
-      for (let page = 0; page < 30; page++) {
+      for (let page = 0; page < 15; page++) {
         const from = page * 1000;
         const to = from + 999;
-        const res = await fetch(
+        const res = await sbFetch(
           `${cfg.url}/rest/v1/plts_telemetry?select=ts,lux,temp_c,pv_p,mppt_p,batt_p,load_p${tailFilter}&order=ts.asc`,
-          { headers: sbHeaders(cfg.key, { Range: `${from}-${to}` }) }
+          { headers: sbHeaders(cfg.key, { Range: `${from}-${to}` }) },
+          6000
         );
         if (!res.ok) break;
         const chunk = await res.json();
@@ -308,9 +335,9 @@ module.exports = async function handler(req, res) {
           const to = from + pageSize - 1;
           const url = `${cfg.url}/rest/v1/plts_telemetry?select=ts,lux,temp_c,pv_v,pv_i,pv_p,mppt_v,mppt_i,mppt_p,batt_v,batt_i,batt_p,load_v,load_i,load_p${dateFilter}&order=ts.asc`;
 
-          const r = await fetch(url, {
+          const r = await sbFetch(url, {
             headers: sbHeaders(cfg.key, { Range: `${from}-${to}` }),
-          });
+          }, 8000);
           if (!r.ok) {
             const errTxt = await r.text();
             return res.status(500).json({ ok: false, error: errTxt });
@@ -333,6 +360,8 @@ module.exports = async function handler(req, res) {
       // 2. Data Grafik 24 Jam untuk 1 tanggal spesifik
       if (mode === "chart" && filterDate) {
         const chartPoints = await fetchChartDay(cfg, filterDate);
+        const todayWib = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
+        setGetCacheHeaders(res, filterDate < todayWib ? 60 : 15, filterDate < todayWib ? 180 : 30);
         return res.status(200).json({
           ok: true,
           cloud: true,
@@ -347,25 +376,28 @@ module.exports = async function handler(req, res) {
         const rawDays = String(req.query?.days || "7").toLowerCase();
         const wantAll = rawDays === "all";
         const reqDays = wantAll ? 120 : Math.min(120, Math.max(1, Number(rawDays) || 7));
-        const datesRes = await fetch(`${cfg.url}/rest/v1/rpc/get_plts_dates`, {
+        const datesRes = await sbFetch(`${cfg.url}/rest/v1/rpc/get_plts_dates`, {
           method: "POST",
           headers: sbHeaders(cfg.key),
           body: "{}",
-        });
+        }, 7500).catch(() => ({ ok: false }));
 
         let targetDates = [];
+        let rpcDatesOk = false;
         if (datesRes.ok) {
           const datesRaw = await datesRes.json();
           if (Array.isArray(datesRaw)) {
+            rpcDatesOk = true;
             targetDates = datesRaw
               .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d.date_key || "")))
               .sort((a, b) => String(b.date_key).localeCompare(String(a.date_key)))
               .slice(0, reqDays)
               .map((d) => ({ date: String(d.date_key), count: Number(d.row_count || 0) }));
           }
-        } else {
+        }
+        if (!rpcDatesOk) {
           // Fallback tanpa RPC dibatasi agar tetap cepat di Serverless
-          const fallbackDays = wantAll ? 14 : Math.min(14, reqDays);
+          const fallbackDays = Math.min(7, reqDays);
           const nowWib = Date.now() + 7 * 3600000;
           for (let d = 0; d < fallbackDays; d++) {
             const dt = new Date(nowWib - d * 86400000).toISOString().slice(0, 10);
@@ -374,13 +406,13 @@ module.exports = async function handler(req, res) {
         }
 
         const summaries = [];
-        const CHUNK_SIZE = 5;
+        const CHUNK_SIZE = 3;
         for (let i = 0; i < targetDates.length; i += CHUNK_SIZE) {
           const chunk = targetDates.slice(i, i + CHUNK_SIZE);
           const chunkRes = await Promise.all(
             chunk.map(async (item) => {
               const pts = await fetchChartDay(cfg, item.date);
-              const cnt = item.count || (pts.length > 0 ? await fetchExactCount(cfg, item.date) : 0);
+              const cnt = item.count || (rpcDatesOk && pts.length > 0 ? await fetchExactCount(cfg, item.date) : pts.length);
               return summarizeDayPoints(item.date, pts, cnt);
             })
           );
@@ -391,6 +423,7 @@ module.exports = async function handler(req, res) {
           .filter((d) => d.count > 0 || d.pointsCount > 0)
           .sort((a, b) => a.date.localeCompare(b.date));
 
+        setGetCacheHeaders(res, 300, 600);
         return res.status(200).json({
           ok: true,
           cloud: true,
@@ -407,12 +440,12 @@ module.exports = async function handler(req, res) {
         const to = from + limit - 1;
         const dateFilter = buildDateRangeFilter(filterDate);
         const url = `${cfg.url}/rest/v1/plts_telemetry?select=ts,sd,lux,temp_c,pv_v,pv_i,pv_p,mppt_v,mppt_i,mppt_p,batt_v,batt_i,batt_p,load_v,load_i,load_p${dateFilter}&order=ts.${sortDir}`;
-        const r = await fetch(url, {
+        const r = await sbFetch(url, {
           headers: sbHeaders(cfg.key, {
             Range: `${from}-${to}`,
             Prefer: "count=exact",
           }),
-        });
+        }, 8000);
         if (!r.ok) {
           const errTxt = await r.text();
           return res.status(502).json({ ok: false, cloud: false, error: errTxt });
@@ -424,6 +457,7 @@ module.exports = async function handler(req, res) {
         const totalPages = totalRows > 0
           ? Math.max(1, Math.ceil(totalRows / limit))
           : (Array.isArray(rows) && rows.length > 0 ? page : 1);
+        setGetCacheHeaders(res, 10, 20);
         return res.status(200).json({
           ok: true,
           cloud: true,
@@ -436,19 +470,20 @@ module.exports = async function handler(req, res) {
         });
       }
 
-      // 4. Ringkasan saat website dibuka/refresh/polling (Tanggal + Total + 30 baris terbaru + Grafik Hari Ini)
+      // 4. Ringkasan saat website dibuka/refresh/polling (Tanggal + Total + baris terbaru + Grafik Hari Ini)
       if (mode === "summary") {
         const targetDate = filterDate || new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
 
         const [datesRes, latestRes, chartToday] = await Promise.all([
-          fetch(`${cfg.url}/rest/v1/rpc/get_plts_dates`, {
+          sbFetch(`${cfg.url}/rest/v1/rpc/get_plts_dates`, {
             method: "POST",
             headers: sbHeaders(cfg.key),
             body: "{}",
-          }),
-          fetch(
-            `${cfg.url}/rest/v1/plts_telemetry?select=ts,sd,lux,temp_c,pv_v,pv_i,pv_p,mppt_v,mppt_i,mppt_p,batt_v,batt_i,batt_p,load_v,load_i,load_p&order=ts.desc&limit=120`,
-            { headers: sbHeaders(cfg.key) }
+          }, 7500).catch(() => ({ ok: false })),
+          sbFetch(
+            `${cfg.url}/rest/v1/plts_telemetry?select=ts,sd,lux,temp_c,pv_v,pv_i,pv_p,mppt_v,mppt_i,mppt_p,batt_v,batt_i,batt_p,load_v,load_i,load_p&order=ts.desc&limit=60`,
+            { headers: sbHeaders(cfg.key) },
+            8000
           ),
           fetchChartDay(cfg, targetDate),
         ]);
@@ -480,11 +515,9 @@ module.exports = async function handler(req, res) {
           const todayEntry = dates.find((d) => d.date === targetDate);
           todayCount = todayEntry ? todayEntry.count : 0;
         } else {
-          // Fallback jika RPC get_plts_dates belum ada: hitung persis lewat header Content-Range
-          [totalCount, todayCount] = await Promise.all([
-            fetchExactCount(cfg),
-            fetchExactCount(cfg, targetDate),
-          ]);
+          // Fallback ringan: hitung hanya hari ini (terindeks ts), hindari full-table scan count(*)
+          todayCount = await fetchExactCount(cfg, targetDate).catch(() => chartToday.length);
+          totalCount = todayCount;
           const dateSet = new Set([targetDate]);
           for (const r of latestRaw) {
             if (typeof r.ts === "string" && r.ts.length >= 10) dateSet.add(r.ts.slice(0, 10));
@@ -495,6 +528,7 @@ module.exports = async function handler(req, res) {
           }));
         }
 
+        setGetCacheHeaders(res, 30, 60);
         return res.status(200).json({
           ok: true,
           cloud: true,
@@ -508,15 +542,17 @@ module.exports = async function handler(req, res) {
 
       // 5. Default GET: 50 baris terbaru
       const dateQuery = buildDateRangeFilter(filterDate);
-      const r = await fetch(
+      const r = await sbFetch(
         `${cfg.url}/rest/v1/plts_telemetry?select=*${dateQuery}&order=ts.desc&limit=50`,
-        { headers: sbHeaders(cfg.key) }
+        { headers: sbHeaders(cfg.key) },
+        8000
       );
       if (!r.ok) {
         const errTxt = await r.text();
         return res.status(502).json({ ok: false, cloud: false, error: errTxt });
       }
       const rows = await r.json();
+      setGetCacheHeaders(res, 10, 20);
       return res.status(200).json({
         ok: true,
         cloud: true,
@@ -555,13 +591,13 @@ module.exports = async function handler(req, res) {
 
       for (let i = 0; i < rows.length; i += 500) {
         const slice = rows.slice(i, i + 500);
-        const up = await fetch(`${cfg.url}/rest/v1/plts_telemetry?on_conflict=ts`, {
+        const up = await sbFetch(`${cfg.url}/rest/v1/plts_telemetry?on_conflict=ts`, {
           method: "POST",
           headers: sbHeaders(cfg.key, {
             Prefer: "resolution=ignore-duplicates,return=minimal",
           }),
           body: JSON.stringify(slice),
-        });
+        }, 8500);
         if (!up.ok) {
           const errTxt = await up.text();
           return res.status(500).json({ ok: false, error: errTxt });
@@ -579,10 +615,10 @@ module.exports = async function handler(req, res) {
           ? `ts=gte.${encodeURIComponent(filterDate + " 00:00:00")}&ts=lte.${encodeURIComponent(filterDate + " 23:59:59")}`
           : `ts=not.is.null`;
 
-      const del = await fetch(`${cfg.url}/rest/v1/plts_telemetry?${filterParam}`, {
+      const del = await sbFetch(`${cfg.url}/rest/v1/plts_telemetry?${filterParam}`, {
         method: "DELETE",
         headers: sbHeaders(cfg.key),
-      });
+      }, 8500);
       if (!del.ok) {
         const errTxt = await del.text();
         return res.status(500).json({ ok: false, error: errTxt });
@@ -592,6 +628,7 @@ module.exports = async function handler(req, res) {
 
     return res.status(405).json({ error: "Method not allowed" });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message || "Server error" });
+    const code = err && err.statusCode ? Number(err.statusCode) : 500;
+    return res.status(code).json({ ok: false, cloud: false, error: err.message || "Server error" });
   }
 };
