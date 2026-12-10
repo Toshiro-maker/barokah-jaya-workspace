@@ -2842,21 +2842,28 @@ window.addEventListener("DOMContentLoaded", async () => {
   }, 2000);
 
   setInterval(async () => {
-    if (cloudConsecutiveErrs >= 2 && Date.now() - lastCloudAttemptAtMs < 60000) return;
+    const nowMs = Date.now();
     try {
       await flushApiQueue(false);
+    } catch {}
+    if (cloudConsecutiveErrs >= 2 && nowMs - lastCloudAttemptAtMs < 60000) return;
+    // Saat MQTT aktif + data hari ini sudah termuat, hemat egress Supabase (cek ulang tiap 2 menit)
+    const minIntervalMs =
+      isConnected && isDeviceCurrentlyOnline && cloudAvailable && cloudChartTodayPoints.length > 0 ? 120000 : 30000;
+    if (nowMs - lastCloudAttemptAtMs < minIntervalMs) return;
+    try {
       await loadCloudSummary(false);
     } catch {
       cloudConsecutiveErrs++;
     }
-  }, 20000);
+  }, 15000);
 
   setInterval(async () => {
     if (cloudConsecutiveErrs >= 2) return;
     try {
       await loadDailyStats(false);
     } catch {}
-  }, 120000);
+  }, 600000);
 });
 
 function handleWebRuntimeRecovery(errLabel) {
